@@ -26,6 +26,7 @@ from agent_eval.core.deterministic_metrics import (
     calculate_grounding_utilization,
     calculate_latency_metrics,
     calculate_output_density,
+    calculate_run_fingerprint,
     calculate_sandbox_usage,
     calculate_thinking_metrics,
     calculate_token_usage,
@@ -513,3 +514,115 @@ def test_calculate_latency_metrics_nested_tools():
     # The outer span covers 3 seconds. The inner span covers 1.5 seconds.
     # Due to interval merging, the total tool latency should be exactly 3.0s, not 4.5s.
     assert details["tool_latency_seconds"] == 3.0
+
+
+def _fingerprint_trace(**overrides):
+    """One LLM call + one tool call, in the shape ADK traces use."""
+    trace = [
+        {
+            "name": "call_llm",
+            "start_time": 0,
+            "end_time": 1_000_000_000,
+            "attributes": {
+                "gen_ai.request.model": "gemini-3.1-flash",
+                "gcp.vertex.agent.llm_response": json.dumps({
+                    "candidates": [{
+                        "content": {"parts": [{"text": "The invoice total is $42."}]}
+                    }],
+                    "usage_metadata": {
+                        "prompt_token_count": 100,
+                        "candidates_token_count": 10,
+                        "cached_content_token_count": 50,
+                        "total_token_count": 110,
+                    },
+                }),
+            },
+        },
+        {
+            "name": "execute_tool lookup_invoice",
+            "start_time": 1_000_000_000,
+            "end_time": 2_000_000_000,
+            "attributes": {
+                "tool.name": "lookup_invoice",
+                "tool.input": json.dumps({"invoice_id": "INV-001"}),
+            },
+        },
+    ]
+    trace[0].update(overrides.pop("llm_span", {}))
+    trace[1].update(overrides.pop("tool_span", {}))
+    return trace
+
+
+def test_calculate_run_fingerprint_identical_traces():
+    """Same trace twice must give the same fingerprint."""
+    trace = _fingerprint_trace()
+    score_a, _, details_a = calculate_run_fingerprint(trace)
+    score_b, _, details_b = calculate_run_fingerprint(_fingerprint_trace())
+    assert score_a == 1.0 == score_b
+    assert details_a["fingerprint"] == details_b["fingerprint"]
+    assert len(details_a["fingerprint"]) == 64  # sha256 hex
+    assert details_a["span_count"] == 2
+    assert details_a["llm_call_count"] == 1
+    assert details_a["tool_call_count"] == 1
+    assert details_a["tool_sequence"] == ["lookup_invoice"]
+    assert details_a["output_hash"] == details_b["output_hash"]
+
+
+def test_calculate_run_fingerprint_ignores_timestamps_and_cache():
+    """Timing and cache/token-count drift must not change the fingerprint."""
+    a = _fingerprint_trace()
+    b = _fingerprint_trace()
+    b[0]["start_time"] = 9_999_000_000_000
+    b[0]["end_time"] = 10_000_000_000_000
+    b[1]["start_time"] = 10_000_000_000_000
+    b[1]["end_time"] = 11_000_000_000_000
+    # Simulate a cache-state change: cached tokens 50 -> 0, total 110 -> 60.
+    payload = json.loads(b[0]["attributes"]["gcp.vertex.agent.llm_response"])
+    payload["usage_metadata"]["cached_content_token_count"] = 0
+    payload["usage_metadata"]["total_token_count"] = 60
+    b[0]["attributes"]["gcp.vertex.agent.llm_response"] = json.dumps(payload)
+    _, _, details_a = calculate_run_fingerprint(a)
+    _, _, details_b = calculate_run_fingerprint(b)
+    assert details_a["fingerprint"] == details_b["fingerprint"]
+
+
+def test_calculate_run_fingerprint_differs_on_tool_or_text_change():
+    """A different tool input or LLM text must change the fingerprint."""
+    _, _, base = calculate_run_fingerprint(_fingerprint_trace())
+    changed_tool = _fingerprint_trace()
+    changed_tool[1]["attributes"]["tool.input"] = json.dumps(
+        {"invoice_id": "INV-999"})
+    _, _, det_tool = calculate_run_fingerprint(changed_tool)
+    assert det_tool["fingerprint"] != base["fingerprint"]
+    changed_text = _fingerprint_trace()
+    payload = json.loads(
+        changed_text[0]["attributes"]["gcp.vertex.agent.llm_response"])
+    payload["candidates"][0]["content"]["parts"][0]["text"] = (
+        "The invoice total is $43.")
+    changed_text[0]["attributes"]["gcp.vertex.agent.llm_response"] = (
+        json.dumps(payload))
+    _, _, det_text = calculate_run_fingerprint(changed_text)
+    assert det_text["fingerprint"] != base["fingerprint"]
+    assert det_text["output_hash"] != base["output_hash"]
+
+
+def test_calculate_run_fingerprint_empty():
+    """Empty trace scores 0.0 with no details, like the other metrics."""
+    score, explanation, details = calculate_run_fingerprint([])
+    assert score == 0.0
+    assert "No trace data available" in explanation
+    assert details == {}
+
+
+def test_evaluate_deterministic_metrics_includes_run_fingerprint():
+    """The registry entry must be reachable through the orchestrator."""
+    results = evaluate_deterministic_metrics(
+        session_state={},
+        session_trace=_fingerprint_trace(),
+        agents_evaluated=["my_agent"],
+        question_metadata={},
+        metrics_to_run=["run_fingerprint"],
+    )
+    assert "run_fingerprint" in results
+    assert results["run_fingerprint"]["score"] == 1.0
+    assert len(results["run_fingerprint"]["details"]["fingerprint"]) == 64
