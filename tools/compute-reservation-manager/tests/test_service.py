@@ -1,0 +1,122 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Unit tests for ReservationSyncService orchestration, dry-run, and error isolation."""
+
+from __future__ import annotations
+
+import io
+import json
+from unittest.mock import MagicMock
+
+from reservation_manager.config import Config
+from reservation_manager.errors import ReservationApiError
+from reservation_manager.logging_utils import configure_logging
+from reservation_manager.models import (
+    ActionType,
+    InventoryResult,
+    ReservationSpec,
+    UsageDemand,
+)
+from reservation_manager.service import ReservationSyncService
+
+
+def test_dry_run_plans_without_mutating_api(base_config: Config) -> None:
+    spec = ReservationSpec(zone="us-central1-a", machine_type="n2-standard-4")
+    inventory_mock = MagicMock()
+    inventory_mock.fetch_running_usage.return_value = InventoryResult(
+        usage={spec: UsageDemand(spec=spec, count_by_project={"200": 3})},
+        instances_scanned=4,
+        instances_eligible=3,
+        skipped_instances={"spot_or_preemptible": 1},
+    )
+
+    compute_mock = MagicMock()
+    compute_mock.get_project_number.return_value = "100"
+    compute_mock.list_reservations.return_value = []
+
+    service = ReservationSyncService(inventory_client=inventory_mock,
+                                     compute_client=compute_mock)
+    report = service.run(base_config)
+
+    assert report.dry_run is True
+    assert report.has_errors is False
+    assert len(report.actions_planned) == 1
+    assert len(report.actions_executed) == 0
+    compute_mock.create_reservation.assert_not_called()
+
+
+def test_stockout_error_is_logged_as_json_to_stderr_and_isolated(
+        base_config: Config) -> None:
+    log_buf = io.StringIO()
+    configure_logging("INFO", stream=log_buf)
+
+    live_cfg = base_config.with_overrides({"dry_run": False})
+    spec_a = ReservationSpec(zone="us-central1-a", machine_type="a2-highgpu-1g")
+    spec_b = ReservationSpec(zone="europe-west1-b",
+                             machine_type="n2-standard-4")
+
+    inventory_mock = MagicMock()
+    inventory_mock.fetch_running_usage.return_value = InventoryResult(
+        usage={
+            spec_a: UsageDemand(spec=spec_a, count_by_project={"200": 2}),
+            spec_b: UsageDemand(spec=spec_b, count_by_project={"200": 5}),
+        },
+        instances_scanned=7,
+        instances_eligible=7,
+        skipped_instances={},
+    )
+
+    compute_mock = MagicMock()
+    compute_mock.get_project_number.return_value = "100"
+    compute_mock.list_reservations.return_value = []
+
+    def _create_side_effect(project_id: str, action) -> None:
+        if action.zone == "us-central1-a":
+            raise ReservationApiError(
+                "Zone us-central1-a does not have enough resources available",
+                category="stockout",
+                action_type=ActionType.CREATE.value,
+                zone=action.zone,
+                reservation_name=action.reservation_name,
+                gcp_error_code="ZONE_RESOURCE_POOL_EXHAUSTED",
+                operation_id="op-stockout-1",
+            )
+
+    compute_mock.create_reservation.side_effect = _create_side_effect
+
+    service = ReservationSyncService(inventory_client=inventory_mock,
+                                     compute_client=compute_mock)
+    report = service.run(live_cfg)
+
+    # Stockout on zone A did not prevent zone B from succeeding!
+    assert report.has_errors is True
+    assert len(report.errors) == 1
+    assert report.errors[0]["category"] == "stockout"
+    assert report.errors[0]["zone"] == "us-central1-a"
+    assert len(report.actions_executed) == 1
+    assert report.actions_executed[0].zone == "europe-west1-b"
+
+    # Verify structured JSON error event was emitted.
+    log_entries = [
+        json.loads(line)
+        for line in log_buf.getvalue().splitlines()
+        if line.strip()
+    ]
+    api_err_logs = [
+        e for e in log_entries if e.get("event") == "reservation_api_error"
+    ]
+    assert len(api_err_logs) == 1
+    assert api_err_logs[0]["severity"] == "ERROR"
+    assert api_err_logs[0]["error_category"] == "stockout"
+    assert api_err_logs[0]["gcp_error_code"] == "ZONE_RESOURCE_POOL_EXHAUSTED"

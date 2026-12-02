@@ -1,0 +1,509 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Unit tests for the pure reservation reconciliation engine."""
+
+from __future__ import annotations
+
+import io
+import json
+
+from reservation_manager.config import Config
+from reservation_manager.logging_utils import configure_logging
+from reservation_manager.models import ActionType, ReservationSpec, UsageDemand
+from reservation_manager.reconciler import build_reconciliation_plan
+from tests.conftest import make_existing_reservation
+
+CENTRAL_NUM = "100000000001"
+
+
+def test_groups_cross_project_usage_into_single_shared_reservation(
+        base_config: Config) -> None:
+    spec = ReservationSpec(zone="us-central1-a", machine_type="n2-standard-4")
+    usage = {
+        spec:
+            UsageDemand(
+                spec=spec,
+                count_by_project={
+                    CENTRAL_NUM: 2,
+                    "200": 5,
+                    "300": 3
+                },
+            )
+    }
+
+    actions = build_reconciliation_plan(usage, [], CENTRAL_NUM, base_config)
+    assert len(actions) == 1
+    action = actions[0]
+    assert action.action_type == ActionType.CREATE
+    assert action.target_count == 10
+    assert action.target_share_type == "SPECIFIC_PROJECTS"
+    # Central owner project must NOT be listed in consumer_projects
+    assert action.consumer_projects == frozenset({"200", "300"})
+
+
+def test_central_project_only_usage_creates_local_reservation(
+        base_config: Config) -> None:
+    spec = ReservationSpec(zone="us-central1-a", machine_type="n2-standard-4")
+    usage = {spec: UsageDemand(spec=spec, count_by_project={CENTRAL_NUM: 4})}
+
+    actions = build_reconciliation_plan(usage, [], CENTRAL_NUM, base_config)
+    assert len(actions) == 1
+    assert actions[0].action_type == ActionType.CREATE
+    assert actions[0].target_count == 4
+    assert actions[0].target_share_type == "LOCAL"
+    assert actions[0].consumer_projects == frozenset()
+
+
+def test_deducts_unmanaged_reservations_respecting_share_scope(
+        base_config: Config) -> None:
+    spec = ReservationSpec(zone="us-central1-a", machine_type="n2-standard-4")
+    usage = {
+        spec:
+            UsageDemand(
+                spec=spec,
+                count_by_project={
+                    CENTRAL_NUM: 2,
+                    "200": 6,
+                    "300": 4
+                },
+            )
+    }
+    existing = [
+        # LOCAL unmanaged (4): can only cover central project's 2 VMs, NOT 200 or 300!
+        make_existing_reservation(
+            name="manual-local-res",
+            spec=spec,
+            count=4,
+            share_type="LOCAL",
+            is_managed=False,
+        ),
+        # Unmanaged shared ONLY with project 200 (6): fully covers project 200.
+        make_existing_reservation(
+            name="cud-proj-200",
+            spec=spec,
+            count=6,
+            commitment="projects/central/regions/us-central1/commitments/cud-1",
+            share_type="SPECIFIC_PROJECTS",
+            shared_project_numbers=frozenset({"200"}),
+            is_managed=False,
+        ),
+        # Unmanaged specific_reservation_required=True: MUST be ignored for ANY_RESERVATION usage!
+        make_existing_reservation(
+            name="targeted-res",
+            spec=spec,
+            count=10,
+            specific_reservation_required=True,
+            share_type="SPECIFIC_PROJECTS",
+            shared_project_numbers=frozenset({"300"}),
+            is_managed=False,
+        ),
+    ]
+
+    actions = build_reconciliation_plan(usage, existing, CENTRAL_NUM,
+                                        base_config)
+    assert len(actions) == 1
+    assert actions[0].action_type == ActionType.CREATE
+    assert actions[0].target_count == 4
+    assert actions[0].target_share_type == "SPECIFIC_PROJECTS"
+    # Only project 300 still needs coverage (200 was exclusively covered by cud-proj-200).
+    assert actions[0].consumer_projects == frozenset({"300"})
+
+
+def test_unmanaged_shared_pool_overlap_keeps_all_pool_consumers_shared(
+    base_config: Config,) -> None:
+    spec = ReservationSpec(zone="us-central1-a", machine_type="n2-standard-4")
+    usage = {
+        spec: UsageDemand(spec=spec, count_by_project={
+            "200": 4,
+            "300": 4
+        })
+    }
+    existing = [
+        make_existing_reservation(
+            name="unmanaged-shared-pool",
+            spec=spec,
+            count=4,
+            share_type="SPECIFIC_PROJECTS",
+            shared_project_numbers=frozenset({"200", "300"}),
+            is_managed=False,
+        ),
+    ]
+
+    actions = build_reconciliation_plan(usage, existing, CENTRAL_NUM,
+                                        base_config)
+    assert len(actions) == 1
+    assert actions[0].target_count == 4
+    # Both 200 and 300 share the unmanaged pool, so both must be able to consume the managed one.
+    assert actions[0].consumer_projects == frozenset({"200", "300"})
+
+
+def test_scale_up_and_scale_down_within_10_percent_guardrail(
+        base_config: Config) -> None:
+    spec_up = ReservationSpec(zone="us-central1-a",
+                              machine_type="n2-standard-4")
+    spec_down_ok = ReservationSpec(zone="us-central1-a",
+                                   machine_type="n2-standard-8")
+    spec_down_blocked = ReservationSpec(zone="us-central1-a",
+                                        machine_type="n2-standard-16")
+
+    existing = [
+        make_existing_reservation(
+            name=spec_up.reservation_name("auto-res-"),
+            spec=spec_up,
+            count=10,
+            share_type="SPECIFIC_PROJECTS",
+            shared_project_numbers=frozenset({"200"}),
+        ),
+        make_existing_reservation(
+            name=spec_down_ok.reservation_name("auto-res-"),
+            spec=spec_down_ok,
+            count=20,
+            share_type="SPECIFIC_PROJECTS",
+            shared_project_numbers=frozenset({"200"}),
+        ),
+        make_existing_reservation(
+            name=spec_down_blocked.reservation_name("auto-res-"),
+            spec=spec_down_blocked,
+            count=20,
+            share_type="SPECIFIC_PROJECTS",
+            shared_project_numbers=frozenset({"200", "300"}),
+        ),
+    ]
+
+    usage = {
+        # 10 -> 15 (scale up)
+        spec_up:
+            UsageDemand(spec=spec_up, count_by_project={"200": 15}),
+        # 20 -> 18 (10.0% drop -> allowed by default 10% guardrail)
+        spec_down_ok:
+            UsageDemand(spec=spec_down_ok, count_by_project={"200": 18}),
+        # 20 -> 17 (15.0% drop > 10% -> blocked! And consumer 300 removal must be withheld)
+        spec_down_blocked:
+            UsageDemand(spec=spec_down_blocked, count_by_project={"200": 17}),
+    }
+
+    actions = build_reconciliation_plan(usage, existing, CENTRAL_NUM,
+                                        base_config)
+    by_name = {a.reservation_name: a for a in actions}
+
+    assert by_name[spec_up.reservation_name(
+        "auto-res-")].action_type == ActionType.RESIZE_UP
+    assert by_name[spec_up.reservation_name("auto-res-")].target_count == 15
+
+    assert by_name[spec_down_ok.reservation_name(
+        "auto-res-")].action_type == ActionType.RESIZE_DOWN
+    assert by_name[spec_down_ok.reservation_name(
+        "auto-res-")].target_count == 18
+
+    blocked_actions = [
+        a for a in actions
+        if a.reservation_name == spec_down_blocked.reservation_name("auto-res-")
+    ]
+    assert len(blocked_actions) == 1
+    assert blocked_actions[0].action_type == ActionType.SKIP_SAFETY_GUARD
+    assert blocked_actions[0].drop_percent == 15.0
+
+
+def test_delete_at_zero_usage_respects_min_drop_and_guardrail(
+        base_config: Config) -> None:
+    spec_small = ReservationSpec(zone="us-central1-a",
+                                 machine_type="n2-standard-4")
+    spec_large = ReservationSpec(zone="us-central1-a",
+                                 machine_type="n2-standard-8")
+
+    existing = [
+        # count=1 < scale_down_guard_min_drop(2) -> allowed to delete when usage hits 0
+        make_existing_reservation(
+            name=spec_small.reservation_name("auto-res-"),
+            spec=spec_small,
+            count=1,
+            share_type="LOCAL",
+        ),
+        # count=10 >= 2 and 100% > 10% -> blocked by safety guard
+        make_existing_reservation(
+            name=spec_large.reservation_name("auto-res-"),
+            spec=spec_large,
+            count=10,
+            share_type="LOCAL",
+        ),
+    ]
+
+    actions = build_reconciliation_plan({}, existing, CENTRAL_NUM, base_config)
+    by_name = {a.reservation_name: a for a in actions}
+    assert by_name[spec_small.reservation_name(
+        "auto-res-")].action_type == ActionType.DELETE
+    assert (by_name[spec_large.reservation_name("auto-res-")].action_type ==
+            ActionType.SKIP_SAFETY_GUARD)
+
+    # With force_scale_down=True, both are deleted.
+    forced_cfg = base_config.with_overrides({"force_scale_down": True})
+    forced_actions = build_reconciliation_plan({}, existing, CENTRAL_NUM,
+                                               forced_cfg)
+    assert all(a.action_type == ActionType.DELETE for a in forced_actions)
+    assert len(forced_actions) == 2
+
+
+def test_sharing_transitions_local_and_specific_projects(
+        base_config: Config) -> None:
+    spec_l2s = ReservationSpec(zone="us-central1-a",
+                               machine_type="n2-standard-2")
+    spec_s2l = ReservationSpec(zone="us-central1-a",
+                               machine_type="n2-standard-4")
+    spec_diff = ReservationSpec(zone="us-central1-a",
+                                machine_type="n2-standard-8")
+
+    existing = [
+        make_existing_reservation(
+            name=spec_l2s.reservation_name("auto-res-"),
+            spec=spec_l2s,
+            count=5,
+            share_type="LOCAL",
+        ),
+        make_existing_reservation(
+            name=spec_s2l.reservation_name("auto-res-"),
+            spec=spec_s2l,
+            count=5,
+            share_type="SPECIFIC_PROJECTS",
+            shared_project_numbers=frozenset({"200"}),
+        ),
+        make_existing_reservation(
+            name=spec_diff.reservation_name("auto-res-"),
+            spec=spec_diff,
+            count=5,
+            share_type="SPECIFIC_PROJECTS",
+            shared_project_numbers=frozenset({"200", "300"}),
+        ),
+    ]
+    usage = {
+        spec_l2s:
+            UsageDemand(spec=spec_l2s, count_by_project={"200": 5}),
+        spec_s2l:
+            UsageDemand(spec=spec_s2l, count_by_project={CENTRAL_NUM: 5}),
+        spec_diff:
+            UsageDemand(spec=spec_diff, count_by_project={
+                "200": 2,
+                "400": 3
+            }),
+    }
+
+    actions = build_reconciliation_plan(usage, existing, CENTRAL_NUM,
+                                        base_config)
+    assert all(a.action_type == ActionType.UPDATE_SHARING for a in actions)
+
+    l2s = [
+        a for a in actions
+        if a.reservation_name == spec_l2s.reservation_name("auto-res-")
+    ][0]
+    assert l2s.current_share_type == "LOCAL"
+    assert l2s.target_share_type == "SPECIFIC_PROJECTS"
+    assert l2s.consumer_projects_to_add == frozenset({"200"})
+
+    s2l = [
+        a for a in actions
+        if a.reservation_name == spec_s2l.reservation_name("auto-res-")
+    ][0]
+    assert s2l.current_share_type == "SPECIFIC_PROJECTS"
+    assert s2l.target_share_type == "LOCAL"
+
+    diff_actions = [
+        a for a in actions
+        if a.reservation_name == spec_diff.reservation_name("auto-res-")
+    ]
+    assert len(diff_actions) == 2
+    assert diff_actions[0].consumer_projects_to_add == frozenset({"400"})
+    assert diff_actions[1].consumer_projects_to_remove == frozenset({"300"})
+
+
+def test_minimal_bin_packed_sharding_for_over_1000_vms_and_100_projects(
+    base_config: Config,) -> None:
+    # 125 consumer projects with 10 VMs each = 1,250 VMs -> needs only 2 shards
+    # (100 projects / 1,000 VMs in shard 0, 25 projects / 250 VMs in shard 1),
+    # plus 50 VMs in central owner project piggybacking onto shard 1 -> still only 2 shards!
+    spec = ReservationSpec(zone="us-central1-a", machine_type="n2-standard-4")
+    counts = {f"{2000 + i}": 10 for i in range(125)}
+    counts[CENTRAL_NUM] = 50
+    usage = {spec: UsageDemand(spec=spec, count_by_project=counts)}
+
+    actions = build_reconciliation_plan(usage, [], CENTRAL_NUM, base_config)
+    creates = [a for a in actions if a.action_type == ActionType.CREATE]
+    assert len(creates) == 2
+    assert sum(a.target_count for a in creates) == 1300
+    assert all(a.target_count <= 1000 for a in creates)
+    assert all(len(a.consumer_projects) <= 100 for a in creates)
+    assert creates[0].reservation_name == spec.reservation_name("auto-res-",
+                                                                shard_index=0)
+    assert creates[1].reservation_name == spec.reservation_name("auto-res-",
+                                                                shard_index=1)
+
+
+def test_per_zone_100_reservation_limit_prioritizes_largest_and_logs_error(
+    base_config: Config,) -> None:
+    log_buf = io.StringIO()
+    configure_logging("INFO", stream=log_buf)
+
+    cfg = base_config.with_overrides({"max_reservations_per_zone": 3})
+
+    # 1 unmanaged reservation already in zone -> headroom for only 2 new managed reservations
+    existing = [
+        make_existing_reservation(
+            name="unmanaged-1",
+            zone="us-central1-a",
+            machine_type="c2-standard-4",
+            count=2,
+            is_managed=False,
+        )
+    ]
+
+    spec_small = ReservationSpec(zone="us-central1-a",
+                                 machine_type="n2-standard-2")
+    spec_med = ReservationSpec(zone="us-central1-a",
+                               machine_type="n2-standard-4")
+    spec_big = ReservationSpec(zone="us-central1-a",
+                               machine_type="n2-standard-8")
+
+    usage = {
+        spec_small: UsageDemand(spec=spec_small, count_by_project={"200": 1}),
+        spec_med: UsageDemand(spec=spec_med, count_by_project={"200": 5}),
+        spec_big: UsageDemand(spec=spec_big, count_by_project={"200": 20}),
+    }
+
+    actions = build_reconciliation_plan(usage, existing, CENTRAL_NUM, cfg)
+    creates = [a for a in actions if a.action_type == ActionType.CREATE]
+    skipped = [
+        a for a in actions if a.action_type == ActionType.SKIP_LIMIT_EXCEEDED
+    ]
+
+    assert [a.spec.machine_type for a in creates
+           ] == ["n2-standard-8", "n2-standard-4"]
+    assert len(skipped) == 1
+    assert skipped[0].spec.machine_type == "n2-standard-2"
+
+    log_events = [
+        json.loads(line)
+        for line in log_buf.getvalue().splitlines()
+        if line.strip()
+    ]
+    limit_logs = [
+        e for e in log_events if e.get("event") == "reservation_limit_exceeded"
+    ]
+    assert len(limit_logs) == 1
+    assert limit_logs[0]["severity"] == "ERROR"
+    assert limit_logs[0]["limit_type"] == "max_reservations_per_zone"
+    assert limit_logs[0]["uncovered_vm_count"] == 1
+
+
+def test_zone_approaching_80_percent_limit_emits_warning_log(
+        base_config: Config) -> None:
+    log_buf = io.StringIO()
+    configure_logging("INFO", stream=log_buf)
+
+    cfg = base_config.with_overrides({"max_reservations_per_zone": 5})
+    usage = {
+        ReservationSpec(zone="us-central1-a",
+                        machine_type=f"n2-standard-{2**i}"):
+            UsageDemand(
+                spec=ReservationSpec(zone="us-central1-a",
+                                     machine_type=f"n2-standard-{2**i}"),
+                count_by_project={"200": 2},
+            ) for i in range(1, 5)  # 4 / 5 = 80%
+    }
+
+    actions = build_reconciliation_plan(usage, [], CENTRAL_NUM, cfg)
+    assert len(actions) == 4
+    log_events = [
+        json.loads(line)
+        for line in log_buf.getvalue().splitlines()
+        if line.strip()
+    ]
+    warn_logs = [
+        e for e in log_events
+        if e.get("event") == "reservation_limit_approaching"
+    ]
+    assert len(warn_logs) == 1
+    assert warn_logs[0]["severity"] == "WARNING"
+    assert warn_logs[0]["projected_reservations"] == 4
+
+
+def test_delete_ordered_before_create_when_zone_is_at_capacity(
+        base_config: Config) -> None:
+    cfg = base_config.with_overrides({"max_reservations_per_zone": 2})
+
+    old_spec = ReservationSpec(zone="us-central1-a",
+                               machine_type="n2-standard-2")
+    keep_spec = ReservationSpec(zone="us-central1-a",
+                                machine_type="n2-standard-4")
+    new_spec = ReservationSpec(zone="us-central1-a",
+                               machine_type="n2-standard-8")
+
+    existing = [
+        make_existing_reservation(
+            name=old_spec.reservation_name("auto-res-"),
+            spec=old_spec,
+            count=1,
+            share_type="LOCAL",
+        ),
+        make_existing_reservation(
+            name=keep_spec.reservation_name("auto-res-"),
+            spec=keep_spec,
+            count=5,
+            share_type="LOCAL",
+        ),
+    ]
+    usage = {
+        keep_spec:
+            UsageDemand(spec=keep_spec, count_by_project={CENTRAL_NUM: 5}),
+        new_spec:
+            UsageDemand(spec=new_spec, count_by_project={CENTRAL_NUM: 3}),
+    }
+
+    actions = build_reconciliation_plan(usage, existing, CENTRAL_NUM, cfg)
+    assert [a.action_type for a in actions
+           ] == [ActionType.DELETE, ActionType.CREATE]
+
+
+def test_per_spec_100_shared_reservation_limit_emits_error_and_skips(
+    base_config: Config,) -> None:
+    log_buf = io.StringIO()
+    configure_logging("INFO", stream=log_buf)
+
+    spec = ReservationSpec(zone="us-central1-a", machine_type="n2-standard-4")
+    # 100 existing unmanaged shared reservations for this exact spec (shared with project 999 only)
+    existing = [
+        make_existing_reservation(
+            name=f"unmanaged-shared-{i}",
+            spec=spec,
+            count=1,
+            share_type="SPECIFIC_PROJECTS",
+            shared_project_numbers=frozenset({"999"}),
+            is_managed=False,
+        ) for i in range(100)
+    ]
+    # Consumer project 200 cannot use those 100 reservations, so reconciler wants a new shared one
+    usage = {spec: UsageDemand(spec=spec, count_by_project={"200": 5})}
+
+    actions = build_reconciliation_plan(usage, existing, CENTRAL_NUM,
+                                        base_config)
+    assert len(actions) == 1
+    assert actions[0].action_type == ActionType.SKIP_LIMIT_EXCEEDED
+
+    log_events = [
+        json.loads(line)
+        for line in log_buf.getvalue().splitlines()
+        if line.strip()
+    ]
+    limit_logs = [
+        e for e in log_events if e.get("event") == "reservation_limit_exceeded"
+    ]
+    assert len(limit_logs) == 1
+    assert limit_logs[0]["limit_type"] == "max_shared_reservations_per_spec"
