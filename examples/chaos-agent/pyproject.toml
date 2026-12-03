@@ -1,0 +1,80 @@
+[build-system]
+requires = ["setuptools>=77.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "chaos-agent"
+version = "0.17.2"
+description = "Serverless, safety-first chaos engineering assistant for Google Cloud built with ADK and Cloud Workflows."
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+authors = [
+  { name = "Google LLC" },
+]
+keywords = ["google-cloud", "chaos-engineering", "sre", "adk", "cloud-workflows", "fault-injection"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Intended Audience :: System Administrators",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Topic :: System :: Systems Administration",
+]
+dependencies = [
+  "google-adk>=2.0.0,<3.0.0",
+  "google-api-core>=2.19.0,<3.0.0",
+  "google-auth>=2.28.0,<3.0.0",
+  "google-cloud-apphub>=0.5.0,<1.0.0",
+  "google-cloud-asset>=4.0.0,<5.0.0",
+  "google-genai>=1.0.0,<3.0.0",
+  "requests>=2.31.0,<3.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "PyYAML>=6.0.0,<7.0.0",
+  "mypy>=1.11.0,<3.0.0",
+  "pydantic>=2.0.0,<3.0.0",
+  "pytest>=8.0.0,<9.0.0",
+  "ruff>=0.6.0,<1.0.0",
+  "types-requests>=2.31.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["chaos_agent*"]
+
+[tool.setuptools.package-data]
+"chaos_agent.workflows" = ["*.yaml"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 110
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "B", "UP"]
+ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["chaos_agent"]
+force-sort-within-sections = true
+
+[tool.mypy]
+python_version = "3.11"
+warn_return_any = true
+warn_unused_configs = true
+disallow_untyped_defs = true
+check_untyped_defs = true
+no_implicit_optional = true
+
+[[tool.mypy.overrides]]
+module = [
+  "google.*",
+]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
