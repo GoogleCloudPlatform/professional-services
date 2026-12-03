@@ -19,7 +19,8 @@ It runs in three modes from the exact same codebase:
   - Consolidates all matching VMs across all projects in a zone into a **single shared reservation** per exact `(zone, spec)`.
   - Shards only when forced by GCP's per-reservation limits (`1,000` VMs or `100` consumer projects) using greedy First-Fit Decreasing bin-packing.
   - Enforces both GCP's **100 shared reservations per unique SKU** limit and **per-zone reservation limit (`max_reservations_per_zone`, default `100`)**: emits a structured `WARNING` at `>= 80%` utilization, prioritizes highest-VM-count SKUs when constrained, and logs a structured `ERROR` to `stderr` (`event="reservation_limit_exceeded"`) for any skipped overflow.
-- **10% Scale-Down Safety Guardrail**: Creates, scales up, scales down, and deletes managed reservations when usage reaches `0`. Any scale-down or deletion where `drop >= scale_down_guard_min_drop` (default `2`) and `drop_percent > max_scale_down_percent` (default `10.0%`) is **blocked** and logged as a structured `WARNING` to `stderr` (`event="scale_down_blocked_by_guard"`). Pass `force_scale_down: true` to bypass intentionally.
+- **Reconciliation Modes (`grow_and_shrink` vs `grow_only`)**: Supports full bidirectional reconciliation (`reconcile_mode: "grow_and_shrink"`, default) as well as strictly additive growth-only mode (`reconcile_mode: "grow_only"`), which creates new reservations, scales up existing reservations, and adds new consumer projects while never shrinking counts, deleting unused reservations, or removing existing consumer projects.
+- **10% Scale-Down Safety Guardrail**: In `grow_and_shrink` mode, creates, scales up, scales down, and deletes managed reservations when usage reaches `0`. Any scale-down or deletion where `drop >= scale_down_guard_min_drop` (default `2`) and `drop_percent > max_scale_down_percent` (default `10.0%`) is **blocked** and logged as a structured `WARNING` to `stderr` (`event="scale_down_blocked_by_guard"`). Pass `force_scale_down: true` to bypass intentionally.
 - **Well-Defined JSON Logging to `stderr`**: All logs are emitted exclusively as single-line Cloud Logging–compatible JSON objects to `sys.stderr` (`timestamp`, `severity`, `logger`, `event`, `message`, plus structured context). In CLI mode, `stdout` emits only the final JSON `SyncReport`.
 - **Compute Engine API Error Classification (Stockouts, Quotas, Conflicts)**: Synchronous API errors and asynchronous LRO failures are classified (`stockout`, `quota_exceeded`, `permission_or_policy_denied`, `reservation_limit_exceeded`, `conflict_or_in_use`, `not_found`, `operation_timeout`, `transient_api_error`, `api_error`), logged as structured JSON `ERROR` events to `stderr`, recorded in `SyncReport.errors`, and isolated per action so other zones/SKUs still reconcile.
 
@@ -35,6 +36,7 @@ All runtime configuration is wrapped in a single JSON environment variable: **`R
   "central_project_id": "central-reservations-proj",
   "reservation_prefix": "auto-res-",
   "dry_run": true,
+  "reconcile_mode": "grow_and_shrink",
   "max_scale_down_percent": 10.0,
   "scale_down_guard_min_drop": 2,
   "force_scale_down": false,
@@ -55,9 +57,10 @@ All runtime configuration is wrapped in a single JSON environment variable: **`R
 | `central_project_id` | Yes | — | Central GCP project ID hosting the managed reservations. |
 | `reservation_prefix` | No | `"auto-res-"` | RFC1035 lowercase prefix (`1–20` chars) identifying managed reservations. |
 | `dry_run` | No | `true` | When `true`, computes and logs the reconciliation plan without mutating Compute Engine APIs. |
-| `max_scale_down_percent` | No | `10.0` | Maximum allowed single-run reduction percentage (`0.0–100.0`) before the safety guard blocks and logs a warning. |
+| `reconcile_mode` | No | `"grow_and_shrink"` | `"grow_and_shrink"` for full bidirectional sync, or `"grow_only"` for strictly additive sync (only creates, scales up, and adds consumer projects; never shrinks, deletes, or removes consumer projects). |
+| `max_scale_down_percent` | No | `10.0` | Maximum allowed single-run reduction percentage (`0.0–100.0`) before the safety guard blocks and logs a warning (`grow_and_shrink` mode). |
 | `scale_down_guard_min_drop` | No | `2` | Minimum absolute VM reduction before the percentage guardrail triggers (allows `1 -> 0` cleanup when usage stops). |
-| `force_scale_down` | No | `false` | Set `true` to bypass the scale-down guardrail for planned decommissioning. |
+| `force_scale_down` | No | `false` | Set `true` to bypass the scale-down guardrail for planned decommissioning (`grow_and_shrink` mode only; does not override `grow_only`). |
 | `max_reservations_per_zone` | No | `100` | Maximum total reservations allowed per zone in the central project (`1–100`). |
 | `operation_timeout_seconds` | No | `300` | Timeout in seconds when waiting on Compute Engine long-running operations. |
 | `project_include` | No | `[".*"]` | Non-empty list of regexps (`re.search`) matched against each VM's project ID first; project is included if any pattern matches. |
@@ -69,7 +72,7 @@ All runtime configuration is wrapped in a single JSON environment variable: **`R
 
 ### Per-Invocation HTTP Overrides
 
-When invoking the HTTP trigger via `POST`, you may optionally pass a JSON body containing any subset of configuration keys to override the environment defaults for that request (for example `{"dry_run": false}` or `{"force_scale_down": true}`).
+When invoking the HTTP trigger via `POST`, you may optionally pass a JSON body containing any subset of configuration keys to override the environment defaults for that request (for example `{"dry_run": false}`, `{"reconcile_mode": "grow_only"}`, or `{"force_scale_down": true}`).
 
 ---
 
@@ -105,7 +108,7 @@ Or using a local JSON config file:
 
 ```bash
 .venv/bin/python src/main.py --config-file config.json --pretty
-# Override flags: --dry-run / --no-dry-run / --force-scale-down / --log-level DEBUG
+# Override flags: --dry-run / --no-dry-run / --reconcile-mode grow_only / --force-scale-down / --log-level DEBUG
 ```
 
 Exit codes:

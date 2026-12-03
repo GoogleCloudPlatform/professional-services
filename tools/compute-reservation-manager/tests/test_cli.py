@@ -58,12 +58,15 @@ def test_cli_reads_env_json_outputs_report_to_stdout_and_logs_json_to_stderr(
     mock_service = MagicMock()
     mock_service.run.return_value = _make_report(has_error=False)
 
-    code = cli_main(["--no-dry-run", "--force-scale-down"],
-                    service=mock_service)
+    code = cli_main(
+        ["--no-dry-run", "--reconcile-mode", "grow_only", "--force-scale-down"],
+        service=mock_service,
+    )
     assert code == 0
 
     passed_cfg = mock_service.run.call_args.args[0]
     assert passed_cfg.dry_run is False
+    assert passed_cfg.reconcile_mode == "grow_only"
     assert passed_cfg.force_scale_down is True
 
     captured = capsys.readouterr()

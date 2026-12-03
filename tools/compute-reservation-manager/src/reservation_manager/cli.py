@@ -57,6 +57,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Execute live Compute Engine reservation mutations.",
     )
     parser.add_argument(
+        "--reconcile-mode",
+        dest="reconcile_mode",
+        default=None,
+        choices=["grow_and_shrink", "grow_only"],
+        help=
+        ("Reconciliation mode: 'grow_only' (only create/scale up/add sharing) "
+         "or 'grow_and_shrink' (full bidirectional reconciliation)."),
+    )
+    parser.add_argument(
         "--force-scale-down",
         dest="force_scale_down",
         action="store_true",
@@ -99,6 +108,7 @@ def main(
             args.config_file) if args.config_file else Config.from_env()
         overrides = {
             "dry_run": args.dry_run,
+            "reconcile_mode": args.reconcile_mode,
             "force_scale_down": args.force_scale_down,
             "log_level": args.log_level,
         }

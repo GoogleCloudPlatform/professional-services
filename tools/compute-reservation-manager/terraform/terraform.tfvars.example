@@ -36,6 +36,7 @@ time_zone = "Etc/UTC"
 reservation_manager_config = {
   reservation_prefix        = "auto-res-"
   dry_run                   = true
+  reconcile_mode            = "grow_and_shrink" # or "grow_only"
   max_scale_down_percent    = 10.0
   scale_down_guard_min_drop = 2
   force_scale_down          = false

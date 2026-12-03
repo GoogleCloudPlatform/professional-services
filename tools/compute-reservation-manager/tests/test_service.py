@@ -120,3 +120,82 @@ def test_stockout_error_is_logged_as_json_to_stderr_and_isolated(
     assert api_err_logs[0]["severity"] == "ERROR"
     assert api_err_logs[0]["error_category"] == "stockout"
     assert api_err_logs[0]["gcp_error_code"] == "ZONE_RESOURCE_POOL_EXHAUSTED"
+
+
+def test_grow_only_mode_executes_only_additive_actions_and_reports_mode(
+        base_config: Config) -> None:
+    from tests.conftest import make_existing_reservation
+
+    log_buf = io.StringIO()
+    configure_logging("INFO", stream=log_buf)
+
+    cfg = base_config.with_overrides({
+        "dry_run": False,
+        "reconcile_mode": "grow_only",
+    })
+    spec_up = ReservationSpec(zone="us-central1-a",
+                              machine_type="n2-standard-4")
+    spec_down = ReservationSpec(zone="us-central1-a",
+                                machine_type="n2-standard-8")
+    spec_unused = ReservationSpec(zone="us-central1-a",
+                                  machine_type="n2-standard-16")
+
+    inventory_mock = MagicMock()
+    inventory_mock.fetch_running_usage.return_value = InventoryResult(
+        usage={
+            spec_up: UsageDemand(spec=spec_up, count_by_project={"200": 8}),
+            spec_down: UsageDemand(spec=spec_down, count_by_project={"200": 2}),
+        },
+        instances_scanned=10,
+        instances_eligible=10,
+        skipped_instances={},
+    )
+
+    compute_mock = MagicMock()
+    compute_mock.get_project_number.return_value = "100"
+    compute_mock.list_reservations.return_value = [
+        make_existing_reservation(
+            name=spec_up.reservation_name("auto-res-"),
+            spec=spec_up,
+            count=5,
+            share_type="SPECIFIC_PROJECTS",
+            shared_project_numbers=frozenset({"200"}),
+        ),
+        make_existing_reservation(
+            name=spec_down.reservation_name("auto-res-"),
+            spec=spec_down,
+            count=10,
+            share_type="SPECIFIC_PROJECTS",
+            shared_project_numbers=frozenset({"200"}),
+        ),
+        make_existing_reservation(
+            name=spec_unused.reservation_name("auto-res-"),
+            spec=spec_unused,
+            count=4,
+            share_type="LOCAL",
+        ),
+    ]
+
+    service = ReservationSyncService(inventory_client=inventory_mock,
+                                     compute_client=compute_mock)
+    report = service.run(cfg)
+
+    assert report.reconcile_mode == "grow_only"
+    assert report.to_dict()["reconcile_mode"] == "grow_only"
+    assert report.has_errors is False
+    assert len(report.actions_executed) == 1
+    assert report.actions_executed[0].action_type == ActionType.RESIZE_UP
+    assert report.actions_skipped_safety_guard == []
+
+    compute_mock.resize_reservation.assert_called_once()
+    compute_mock.delete_reservation.assert_not_called()
+
+    log_entries = [
+        json.loads(line)
+        for line in log_buf.getvalue().splitlines()
+        if line.strip()
+    ]
+    assert not any(
+        e.get("event") == "scale_down_blocked_by_guard" for e in log_entries)
+    start_log = next(e for e in log_entries if e.get("event") == "sync_start")
+    assert start_log["reconcile_mode"] == "grow_only"

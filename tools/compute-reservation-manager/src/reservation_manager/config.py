@@ -20,21 +20,32 @@ import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
 CONFIG_ENV_VAR = "RESERVATION_MANAGER_CONFIG"
 
+
+class ReconcileMode(StrEnum):
+    """Supported reservation reconciliation modes."""
+
+    GROW_AND_SHRINK = "grow_and_shrink"
+    GROW_ONLY = "grow_only"
+
+
 _CAI_PARENT_RE = re.compile(r"^(organizations|folders|projects)/[^/\s]+$")
 _PREFIX_RE = re.compile(r"^[a-z][-a-z0-9]{0,19}$")
 _PROJECT_ID_RE = re.compile(r"^[a-z][-a-z0-9]{4,28}[a-z0-9]$")
 _VALID_LOG_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
+_VALID_RECONCILE_MODES = frozenset(mode.value for mode in ReconcileMode)
 
 _ALLOWED_CONFIG_KEYS = frozenset({
     "cai_parent",
     "central_project_id",
     "reservation_prefix",
     "dry_run",
+    "reconcile_mode",
     "max_scale_down_percent",
     "scale_down_guard_min_drop",
     "force_scale_down",
@@ -165,6 +176,7 @@ class Config:
     central_project_id: str
     reservation_prefix: str = "auto-res-"
     dry_run: bool = True
+    reconcile_mode: ReconcileMode = ReconcileMode.GROW_AND_SHRINK
     max_scale_down_percent: float = 10.0
     scale_down_guard_min_drop: int = 2
     force_scale_down: bool = False
@@ -184,6 +196,7 @@ class Config:
             "central_project_id": self.central_project_id,
             "reservation_prefix": self.reservation_prefix,
             "dry_run": self.dry_run,
+            "reconcile_mode": self.reconcile_mode.value,
             "max_scale_down_percent": self.max_scale_down_percent,
             "scale_down_guard_min_drop": self.scale_down_guard_min_drop,
             "force_scale_down": self.force_scale_down,
@@ -232,6 +245,17 @@ class Config:
                 "lowercase letters, digits, or hyphens, and be 1-20 characters long."
             )
 
+        reconcile_mode_raw = data.get("reconcile_mode")
+        if reconcile_mode_raw is None:
+            reconcile_mode = ReconcileMode.GROW_AND_SHRINK
+        elif (not isinstance(reconcile_mode_raw, str) or
+              reconcile_mode_raw.strip().lower() not in _VALID_RECONCILE_MODES):
+            raise ConfigError(
+                f"Field 'reconcile_mode' must be one of {sorted(_VALID_RECONCILE_MODES)}."
+            )
+        else:
+            reconcile_mode = ReconcileMode(reconcile_mode_raw.strip().lower())
+
         log_level_raw = data.get("log_level", "INFO")
         if not isinstance(
                 log_level_raw,
@@ -258,6 +282,7 @@ class Config:
             central_project_id=central_project_id,
             reservation_prefix=reservation_prefix,
             dry_run=_require_bool(data, "dry_run", True),
+            reconcile_mode=reconcile_mode,
             max_scale_down_percent=_require_float(data,
                                                   "max_scale_down_percent",
                                                   10.0,

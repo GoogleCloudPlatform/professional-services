@@ -19,7 +19,7 @@ import logging
 from collections import defaultdict
 from dataclasses import dataclass, field
 
-from reservation_manager.config import Config
+from reservation_manager.config import Config, ReconcileMode
 from reservation_manager.logging_utils import log_event
 from reservation_manager.models import (
     ActionType,
@@ -258,8 +258,11 @@ def build_reconciliation_plan(
       - Unmanaged & commitment-attached reservation deduction (respecting share scope).
       - Maximal grouping & minimal sharding (<= 1,000 VMs & <= 100 consumers per reservation).
       - 100-reservation limit enforcement (per unique shared SKU and per zone).
-      - Scale-down percentage safety guardrail (default 10%).
+      - Reconcile mode: 'grow_only' (strictly additive) vs 'grow_and_shrink' (full sync).
+      - Scale-down percentage safety guardrail (default 10%, in 'grow_and_shrink' mode).
     """
+    grow_only = config.reconcile_mode == ReconcileMode.GROW_ONLY
+
     managed_by_key: dict[tuple[str, str], ExistingReservation] = {}
     unmanaged_eligible_by_spec: dict[
         ReservationSpec, list[ExistingReservation]] = defaultdict(list)
@@ -392,41 +395,57 @@ def build_reconciliation_plan(
                     f"Scale up from {existing.count} to {shard.count} VM(s).",
                 ))
         elif shard.count < existing.count:
-            blocked, drop_pct = _is_scale_down_blocked(existing.count,
-                                                       shard.count, config)
-            if blocked:
-                scale_down_blocked = True
-                reason = (
-                    f"Scale-down of '{existing.name}' in {existing.zone} from {existing.count} "
-                    f"to {shard.count} ({drop_pct:.1f}% reduction) exceeds guardrail "
-                    f"max_scale_down_percent={config.max_scale_down_percent:.1f}%. "
-                    f"Skipping scale-down; set force_scale_down=true to override."
+            if grow_only:
+                log_event(
+                    logger,
+                    logging.INFO,
+                    "grow_only_shrink_skipped",
+                    (f"Skipping scale-down of '{existing.name}' in {existing.zone} "
+                     f"from {existing.count} to {shard.count} VM(s) (reconcile_mode=grow_only)."
+                    ),
+                    skipped_action="RESIZE_DOWN",
+                    zone=existing.zone,
+                    reservation_name=existing.name,
+                    machine_type=shard.spec.machine_type,
+                    current_count=existing.count,
+                    target_count=shard.count,
                 )
-                safety_blocked_actions.append(
-                    ReconciliationAction(
-                        action_type=ActionType.SKIP_SAFETY_GUARD,
-                        zone=existing.zone,
-                        reservation_name=existing.name,
-                        spec=shard.spec,
-                        current_count=existing.count,
-                        target_count=shard.count,
-                        drop_percent=drop_pct,
-                        reason=reason,
-                    ))
             else:
-                resize_downs.append(
-                    ReconciliationAction(
-                        action_type=ActionType.RESIZE_DOWN,
-                        zone=existing.zone,
-                        reservation_name=existing.name,
-                        spec=shard.spec,
-                        current_count=existing.count,
-                        target_count=shard.count,
-                        drop_percent=drop_pct,
-                        reason=
-                        (f"Scale down from {existing.count} to {shard.count} VM(s) "
-                         f"({drop_pct:.1f}% reduction)."),
-                    ))
+                blocked, drop_pct = _is_scale_down_blocked(
+                    existing.count, shard.count, config)
+                if blocked:
+                    scale_down_blocked = True
+                    reason = (
+                        f"Scale-down of '{existing.name}' in {existing.zone} from {existing.count} "
+                        f"to {shard.count} ({drop_pct:.1f}% reduction) exceeds guardrail "
+                        f"max_scale_down_percent={config.max_scale_down_percent:.1f}%. "
+                        f"Skipping scale-down; set force_scale_down=true to override."
+                    )
+                    safety_blocked_actions.append(
+                        ReconciliationAction(
+                            action_type=ActionType.SKIP_SAFETY_GUARD,
+                            zone=existing.zone,
+                            reservation_name=existing.name,
+                            spec=shard.spec,
+                            current_count=existing.count,
+                            target_count=shard.count,
+                            drop_percent=drop_pct,
+                            reason=reason,
+                        ))
+                else:
+                    resize_downs.append(
+                        ReconciliationAction(
+                            action_type=ActionType.RESIZE_DOWN,
+                            zone=existing.zone,
+                            reservation_name=existing.name,
+                            spec=shard.spec,
+                            current_count=existing.count,
+                            target_count=shard.count,
+                            drop_percent=drop_pct,
+                            reason=
+                            (f"Scale down from {existing.count} to {shard.count} VM(s) "
+                             f"({drop_pct:.1f}% reduction)."),
+                        ))
 
         # Share-settings reconciliation
         current_consumers = existing.shared_project_numbers
@@ -435,8 +454,13 @@ def build_reconciliation_plan(
         to_remove = current_consumers - target_consumers
 
         if existing.share_type != shard.share_type or to_add or to_remove:
-            if scale_down_blocked:
-                # Never strip consumer projects while scale-down is blocked by guardrail.
+            effective_target_count = (
+                max(existing.count, shard.count) if grow_only else
+                (existing.count if scale_down_blocked else shard.count))
+            if grow_only or scale_down_blocked:
+                # Never strip consumer projects in grow_only mode or while guarded.
+                hold_label = ("reconcile_mode=grow_only"
+                              if grow_only else "scale-down is guarded")
                 if existing.share_type == "LOCAL" and shard.share_type == "SPECIFIC_PROJECTS":
                     share_adds.append(
                         ReconciliationAction(
@@ -445,13 +469,14 @@ def build_reconciliation_plan(
                             reservation_name=existing.name,
                             spec=shard.spec,
                             current_count=existing.count,
-                            target_count=existing.count,
+                            target_count=effective_target_count,
                             current_share_type="LOCAL",
                             target_share_type="SPECIFIC_PROJECTS",
                             consumer_projects=target_consumers,
                             consumer_projects_to_add=target_consumers,
                             reason=
-                            "Convert LOCAL to SPECIFIC_PROJECTS (scale-down guarded).",
+                            (f"Convert LOCAL to SPECIFIC_PROJECTS ({hold_label})."
+                            ),
                         ))
                 elif to_add:
                     share_adds.append(
@@ -461,15 +486,32 @@ def build_reconciliation_plan(
                             reservation_name=existing.name,
                             spec=shard.spec,
                             current_count=existing.count,
-                            target_count=existing.count,
+                            target_count=effective_target_count,
                             current_share_type=existing.share_type,
                             target_share_type="SPECIFIC_PROJECTS",
                             consumer_projects=current_consumers | to_add,
                             consumer_projects_to_add=to_add,
                             reason=
                             (f"Add {len(to_add)} consumer project(s); removals withheld "
-                             f"while scale-down is guarded."),
+                             f"({hold_label})."),
                         ))
+                if grow_only and (to_remove or
+                                  (existing.share_type == "SPECIFIC_PROJECTS"
+                                   and shard.share_type == "LOCAL")):
+                    log_event(
+                        logger,
+                        logging.INFO,
+                        "grow_only_shrink_skipped",
+                        (f"Withholding consumer project removal on '{existing.name}' in "
+                         f"{existing.zone} (reconcile_mode=grow_only)."),
+                        skipped_action="REMOVE_SHARING",
+                        zone=existing.zone,
+                        reservation_name=existing.name,
+                        machine_type=shard.spec.machine_type,
+                        current_share_type=existing.share_type,
+                        desired_share_type=shard.share_type,
+                        consumer_projects_withheld=sorted(to_remove),
+                    )
             else:
                 if existing.share_type == "LOCAL" and shard.share_type == "SPECIFIC_PROJECTS":
                     share_adds.append(
@@ -545,6 +587,24 @@ def build_reconciliation_plan(
     for key, existing in sorted(managed_by_key.items()):
         if key in desired_by_key:
             continue
+        if grow_only:
+            retained_managed_by_zone[existing.zone] += 1
+            log_event(
+                logger,
+                logging.INFO,
+                "grow_only_shrink_skipped",
+                (f"Skipping deletion of unused managed reservation '{existing.name}' in "
+                 f"{existing.zone} ({existing.count} -> 0 VM(s), reconcile_mode=grow_only)."
+                ),
+                skipped_action="DELETE",
+                zone=existing.zone,
+                reservation_name=existing.name,
+                machine_type=existing.spec.machine_type,
+                current_count=existing.count,
+                target_count=0,
+            )
+            continue
+
         blocked, drop_pct = _is_scale_down_blocked(existing.count, 0, config)
         if blocked:
             retained_managed_by_zone[existing.zone] += 1

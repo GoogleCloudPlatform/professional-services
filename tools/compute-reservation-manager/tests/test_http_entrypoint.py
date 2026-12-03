@@ -62,7 +62,8 @@ def test_http_post_with_override_returns_200(
             method="POST",
             data=json.dumps({
                 "dry_run": False,
-                "max_scale_down_percent": 15.0
+                "reconcile_mode": "grow_only",
+                "max_scale_down_percent": 15.0,
             }),
             content_type="application/json",
     ):
@@ -73,7 +74,28 @@ def test_http_post_with_override_returns_200(
     assert body["status"] == "ok"
     passed_cfg = mock_service.run.call_args.args[0]
     assert passed_cfg.dry_run is False
+    assert passed_cfg.reconcile_mode == "grow_only"
     assert passed_cfg.max_scale_down_percent == 15.0
+
+
+def test_http_returns_400_on_invalid_reconcile_mode_override(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(
+        CONFIG_ENV_VAR,
+        json.dumps({
+            "cai_parent": "organizations/999",
+            "central_project_id": "central-res-project",
+        }),
+    )
+    app = flask.Flask(__name__)
+    with app.test_request_context(
+            "/",
+            method="POST",
+            data=json.dumps({"reconcile_mode": "invalid_mode"}),
+            content_type="application/json",
+    ):
+        resp = app_main.handle_sync_request(flask.request)
+    assert resp.status_code == 400
 
 
 def test_http_returns_500_when_report_has_errors(

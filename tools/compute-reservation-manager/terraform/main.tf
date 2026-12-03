@@ -27,6 +27,7 @@ locals {
     central_project_id        = module.project.project_id
     reservation_prefix        = var.reservation_manager_config.reservation_prefix
     dry_run                   = var.reservation_manager_config.dry_run
+    reconcile_mode            = var.reservation_manager_config.reconcile_mode
     max_scale_down_percent    = var.reservation_manager_config.max_scale_down_percent
     scale_down_guard_min_drop = var.reservation_manager_config.scale_down_guard_min_drop
     force_scale_down          = var.reservation_manager_config.force_scale_down

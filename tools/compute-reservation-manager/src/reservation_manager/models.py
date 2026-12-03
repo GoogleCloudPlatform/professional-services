@@ -242,6 +242,7 @@ class SyncReport:
     instances_scanned: int
     instances_eligible: int
     skipped_instances: dict[str, int]
+    reconcile_mode: str = "grow_and_shrink"
     actions_planned: list[ReconciliationAction] = field(default_factory=list)
     actions_executed: list[ReconciliationAction] = field(default_factory=list)
     actions_skipped_safety_guard: list[ReconciliationAction] = field(
@@ -258,6 +259,7 @@ class SyncReport:
         return {
             "status": "error" if self.has_errors else "ok",
             "dry_run": self.dry_run,
+            "reconcile_mode": self.reconcile_mode,
             "cai_parent": self.cai_parent,
             "central_project_id": self.central_project_id,
             "central_project_number": self.central_project_number,

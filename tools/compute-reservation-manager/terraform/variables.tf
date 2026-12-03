@@ -124,6 +124,7 @@ variable "reservation_manager_config" {
   type = object({
     reservation_prefix        = optional(string, "auto-res-")
     dry_run                   = optional(bool, true)
+    reconcile_mode            = optional(string, "grow_and_shrink")
     max_scale_down_percent    = optional(number, 10.0)
     scale_down_guard_min_drop = optional(number, 2)
     force_scale_down          = optional(bool, false)
@@ -137,6 +138,11 @@ variable "reservation_manager_config" {
     log_level                 = optional(string, "INFO")
   })
   default = {}
+
+  validation {
+    condition     = contains(["grow_and_shrink", "grow_only"], var.reservation_manager_config.reconcile_mode)
+    error_message = "reservation_manager_config.reconcile_mode must be one of: grow_and_shrink, grow_only."
+  }
 }
 
 variable "labels" {

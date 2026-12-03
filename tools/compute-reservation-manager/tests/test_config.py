@@ -306,3 +306,39 @@ def test_with_overrides_rejects_unknown_keys(base_config: Config) -> None:
     with pytest.raises(ConfigError,
                        match="Unknown configuration override keys"):
         base_config.with_overrides({"bogus": 1})
+
+
+def test_reconcile_mode_defaults_normalization_and_validation() -> None:
+    from reservation_manager.config import ReconcileMode
+
+    cfg_default = Config.from_dict({
+        "cai_parent": "organizations/123",
+        "central_project_id": "central-proj",
+    })
+    assert cfg_default.reconcile_mode == ReconcileMode.GROW_AND_SHRINK
+    assert cfg_default.to_dict()["reconcile_mode"] == "grow_and_shrink"
+
+    cfg_grow = Config.from_dict({
+        "cai_parent": "organizations/123",
+        "central_project_id": "central-proj",
+        "reconcile_mode": "  GROW_ONLY ",
+    })
+    assert cfg_grow.reconcile_mode == ReconcileMode.GROW_ONLY
+    assert cfg_grow.to_dict()["reconcile_mode"] == "grow_only"
+
+    cfg_overridden = cfg_default.with_overrides({"reconcile_mode": "grow_only"})
+    assert cfg_overridden.reconcile_mode == ReconcileMode.GROW_ONLY
+
+    with pytest.raises(ConfigError, match="reconcile_mode"):
+        Config.from_dict({
+            "cai_parent": "organizations/123",
+            "central_project_id": "central-proj",
+            "reconcile_mode": "shrink_only",
+        })
+
+    with pytest.raises(ConfigError, match="reconcile_mode"):
+        Config.from_dict({
+            "cai_parent": "organizations/123",
+            "central_project_id": "central-proj",
+            "reconcile_mode": 123,
+        })

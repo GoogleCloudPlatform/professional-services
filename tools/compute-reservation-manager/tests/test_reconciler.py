@@ -507,3 +507,185 @@ def test_per_spec_100_shared_reservation_limit_emits_error_and_skips(
     ]
     assert len(limit_logs) == 1
     assert limit_logs[0]["limit_type"] == "max_shared_reservations_per_spec"
+
+
+def test_grow_only_allows_create_resize_up_and_share_adds_while_blocking_shrink_and_delete(
+        base_config: Config) -> None:
+    log_buf = io.StringIO()
+    configure_logging("INFO", stream=log_buf)
+
+    # Even with force_scale_down=True, grow_only must never shrink, delete, or remove shares.
+    cfg = base_config.with_overrides({
+        "reconcile_mode": "grow_only",
+        "force_scale_down": True,
+    })
+
+    spec_create = ReservationSpec(zone="us-central1-a",
+                                  machine_type="n2-standard-2")
+    spec_grow = ReservationSpec(zone="us-central1-a",
+                                machine_type="n2-standard-4")
+    spec_shrink = ReservationSpec(zone="us-central1-a",
+                                  machine_type="n2-standard-8")
+    spec_delete = ReservationSpec(zone="us-central1-a",
+                                  machine_type="n2-standard-16")
+    spec_local_to_shared = ReservationSpec(zone="us-central1-a",
+                                           machine_type="c2-standard-4")
+    spec_shared_to_local = ReservationSpec(zone="us-central1-a",
+                                           machine_type="c2-standard-8")
+
+    existing = [
+        # Count grows (10 -> 15) AND project 300 stops while project 400 joins.
+        make_existing_reservation(
+            name=spec_grow.reservation_name("auto-res-"),
+            spec=spec_grow,
+            count=10,
+            share_type="SPECIFIC_PROJECTS",
+            shared_project_numbers=frozenset({"200", "300"}),
+        ),
+        # Count shrinks (10 -> 9, small drop that grow_and_shrink would allow).
+        make_existing_reservation(
+            name=spec_shrink.reservation_name("auto-res-"),
+            spec=spec_shrink,
+            count=10,
+            share_type="SPECIFIC_PROJECTS",
+            shared_project_numbers=frozenset({"200", "300"}),
+        ),
+        # Usage drops to 0 (count=1, which grow_and_shrink would delete).
+        make_existing_reservation(
+            name=spec_delete.reservation_name("auto-res-"),
+            spec=spec_delete,
+            count=1,
+            share_type="LOCAL",
+        ),
+        # LOCAL -> SPECIFIC_PROJECTS with count unchanged.
+        make_existing_reservation(
+            name=spec_local_to_shared.reservation_name("auto-res-"),
+            spec=spec_local_to_shared,
+            count=5,
+            share_type="LOCAL",
+        ),
+        # SPECIFIC_PROJECTS -> LOCAL (consumer 200 stopped, only central left).
+        make_existing_reservation(
+            name=spec_shared_to_local.reservation_name("auto-res-"),
+            spec=spec_shared_to_local,
+            count=5,
+            share_type="SPECIFIC_PROJECTS",
+            shared_project_numbers=frozenset({"200"}),
+        ),
+    ]
+
+    usage = {
+        spec_create:
+            UsageDemand(spec=spec_create, count_by_project={"200": 3}),
+        spec_grow:
+            UsageDemand(spec=spec_grow, count_by_project={
+                "200": 8,
+                "400": 7
+            }),
+        spec_shrink:
+            UsageDemand(spec=spec_shrink, count_by_project={"200": 9}),
+        spec_local_to_shared:
+            UsageDemand(
+                spec=spec_local_to_shared,
+                count_by_project={
+                    CENTRAL_NUM: 2,
+                    "500": 3
+                },
+            ),
+        spec_shared_to_local:
+            UsageDemand(spec=spec_shared_to_local,
+                        count_by_project={CENTRAL_NUM: 5}),
+    }
+
+    actions = build_reconciliation_plan(usage, existing, CENTRAL_NUM, cfg)
+
+    action_types = {a.action_type for a in actions}
+    assert ActionType.RESIZE_DOWN not in action_types
+    assert ActionType.DELETE not in action_types
+    assert ActionType.SKIP_SAFETY_GUARD not in action_types
+
+    creates = [a for a in actions if a.action_type == ActionType.CREATE]
+    assert len(creates) == 1
+    assert creates[0].spec == spec_create
+    assert creates[0].target_count == 3
+
+    resize_ups = [a for a in actions if a.action_type == ActionType.RESIZE_UP]
+    assert len(resize_ups) == 1
+    assert resize_ups[0].spec == spec_grow
+    assert resize_ups[0].current_count == 10
+    assert resize_ups[0].target_count == 15
+
+    share_updates = [
+        a for a in actions if a.action_type == ActionType.UPDATE_SHARING
+    ]
+    assert len(share_updates) == 2
+    by_spec = {a.spec: a for a in share_updates}
+
+    # spec_grow adds 400 and withholds removal of 300, keeping target_count=15
+    assert by_spec[spec_grow].consumer_projects_to_add == frozenset({"400"})
+    assert by_spec[spec_grow].consumer_projects_to_remove == frozenset()
+    assert by_spec[spec_grow].consumer_projects == frozenset(
+        {"200", "300", "400"})
+    assert by_spec[spec_grow].target_count == 15
+
+    # spec_local_to_shared converts LOCAL -> SPECIFIC_PROJECTS cleanly
+    assert by_spec[spec_local_to_shared].current_share_type == "LOCAL"
+    assert by_spec[
+        spec_local_to_shared].target_share_type == "SPECIFIC_PROJECTS"
+    assert by_spec[spec_local_to_shared].consumer_projects_to_add == frozenset(
+        {"500"})
+
+    # Verify INFO grow_only_shrink_skipped events were emitted (no WARNING/ERROR)
+    log_events = [
+        json.loads(line)
+        for line in log_buf.getvalue().splitlines()
+        if line.strip()
+    ]
+    assert all(e["severity"] == "INFO" for e in log_events)
+    skipped_events = [
+        e for e in log_events if e.get("event") == "grow_only_shrink_skipped"
+    ]
+    skipped_actions = {e["skipped_action"] for e in skipped_events}
+    assert skipped_actions == {"RESIZE_DOWN", "DELETE", "REMOVE_SHARING"}
+
+
+def test_grow_only_counts_retained_zero_usage_reservations_toward_zone_limit(
+        base_config: Config) -> None:
+    cfg = base_config.with_overrides({
+        "reconcile_mode": "grow_only",
+        "max_reservations_per_zone": 2,
+    })
+    stale_spec = ReservationSpec(zone="us-central1-a",
+                                 machine_type="n2-standard-4")
+    keep_spec = ReservationSpec(zone="us-central1-a",
+                                machine_type="n2-standard-8")
+    new_spec = ReservationSpec(zone="us-central1-a",
+                               machine_type="n2-standard-16")
+
+    # 2 existing reservations in zone (stale_spec has 0 demand, but grow_only keeps it!)
+    existing = [
+        make_existing_reservation(
+            name=stale_spec.reservation_name("auto-res-"),
+            spec=stale_spec,
+            count=1,
+            share_type="LOCAL",
+        ),
+        make_existing_reservation(
+            name=keep_spec.reservation_name("auto-res-"),
+            spec=keep_spec,
+            count=5,
+            share_type="LOCAL",
+        ),
+    ]
+    usage = {
+        keep_spec:
+            UsageDemand(spec=keep_spec, count_by_project={CENTRAL_NUM: 5}),
+        new_spec:
+            UsageDemand(spec=new_spec, count_by_project={CENTRAL_NUM: 3}),
+    }
+
+    actions = build_reconciliation_plan(usage, existing, CENTRAL_NUM, cfg)
+    # stale_spec is retained in grow_only mode -> zone is at 2/2 -> SKIP_LIMIT_EXCEEDED
+    assert len(actions) == 1
+    assert actions[0].action_type == ActionType.SKIP_LIMIT_EXCEEDED
+    assert actions[0].spec == new_spec

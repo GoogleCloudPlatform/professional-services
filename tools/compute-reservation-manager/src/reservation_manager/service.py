@@ -89,10 +89,12 @@ class ReservationSyncService:
             logger,
             logging.INFO,
             "sync_start",
-            f"Starting Compute Engine reservation sync (dry_run={config.dry_run})",
+            f"Starting Compute Engine reservation sync "
+            f"(dry_run={config.dry_run}, reconcile_mode={config.reconcile_mode.value})",
             cai_parent=config.cai_parent,
             central_project_id=config.central_project_id,
             dry_run=config.dry_run,
+            reconcile_mode=config.reconcile_mode.value,
             max_scale_down_percent=config.max_scale_down_percent,
             scale_down_guard_min_drop=config.scale_down_guard_min_drop,
             force_scale_down=config.force_scale_down,
@@ -120,6 +122,7 @@ class ReservationSyncService:
 
         report = SyncReport(
             dry_run=config.dry_run,
+            reconcile_mode=config.reconcile_mode.value,
             cai_parent=config.cai_parent,
             central_project_id=config.central_project_id,
             central_project_number=central_project_number,
@@ -221,6 +224,7 @@ class ReservationSyncService:
              f"limit_skipped={len(report.actions_skipped_limit_exceeded)}"),
             **report.to_dict()["summary"],
             dry_run=config.dry_run,
+            reconcile_mode=config.reconcile_mode.value,
         )
         return report
 
