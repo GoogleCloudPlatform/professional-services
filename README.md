@@ -512,6 +512,9 @@ Platform usage.
     script to setup HA VPN between GCP and AWS.
 *   [GCP Azure HA VPN Connection Terraform](tools/gcp-azure-ha-vpn) - Terraform
     code to setup HA VPN between GCP and Microsoft Azure.
+*   [GCP Deprecation Radar](tools/gcp-deprecation-radar) - A lightweight CLI
+    and GitHub Action that audits GCP resource footprints against public
+    deprecation timelines.
 *   [GCP Organization Hierarchy Viewer](tools/gcp-org-hierarchy-viewer) - A CLI
     utility for visualizing your organization hierarchy in the terminal.
 *   [GCPViz](tools/gcpviz) - a visualization tool that takes input from
