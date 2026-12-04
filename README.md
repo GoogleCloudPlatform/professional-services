@@ -117,6 +117,9 @@ them to fit your particular use case.
     alternatives to improve performance.
 *   [Carbon Footprint Reporting](examples/carbon-foortprint-dashboard) - Example of
     using the prebuilt Data studio & Looker template for analysing GCP Carbon Footprint Estimates.
+*   [ChaosAgent](examples/chaos-agent) - ADK-based, safety-first chaos
+    engineering agent for Google Cloud Fault Injection Testing (FIT), App Hub,
+    and Cloud Workflows PromQL watchdogs.
 *   [Cloud Audit Log Samples](examples/audit-log-examples/) - A sample
     collection of Audit Logs for Users and Customers to better the structure,
     contents, and values contained in various log events.
