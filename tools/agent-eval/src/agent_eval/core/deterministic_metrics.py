@@ -18,6 +18,7 @@ These metrics provide objective pass/fail measurements by analyzing trace data
 and session state, without requiring LLM-as-judge evaluation.
 """
 
+import hashlib
 import json
 from typing import Any
 
@@ -765,6 +766,135 @@ def calculate_sandbox_usage(
     return float(sandbox_ops_count), explanation, details
 
 
+def _extract_llm_text(llm_response: Any) -> str:
+    """Best-effort extraction of the response text from an LLM span payload."""
+    if not llm_response:
+        return ""
+    try:
+        data = json.loads(llm_response) if isinstance(
+            llm_response, str) else llm_response
+    except (json.JSONDecodeError, TypeError, AttributeError):
+        return str(llm_response) if isinstance(llm_response, str) else ""
+    if not isinstance(data, dict):
+        return ""
+    # Vertex / Gemini shape: candidates[0].content.parts[].text
+    texts: list[str] = []
+    for cand in data.get("candidates", []) or []:
+        content = cand.get("content", {}) if isinstance(cand, dict) else {}
+        for part in content.get("parts", []) or []:
+            if isinstance(part, dict) and part.get("text"):
+                texts.append(str(part["text"]))
+    if texts:
+        return "\n".join(texts)
+    # Flat fallbacks used by other providers / ADK surfaces.
+    for key in ("text", "output_text", "response"):
+        if isinstance(data.get(key), str):
+            return data[key]
+    return ""
+
+
+def calculate_run_fingerprint(
+    session_trace: list[dict[str, Any]],) -> tuple[float, str, dict[str, Any]]:
+    """
+    Compute a reproducible SHA-256 fingerprint of a single run's trace.
+
+    The fingerprint canonicalises each span to (name, span kind, tool name
+    and input, model, LLM response text, span status) and hashes the
+    ordered list. It deliberately EXCLUDES timestamps, latencies, token
+    counts and usage metadata: those can vary between two otherwise
+    identical runs (cache state, scheduling, timing), so including them
+    would make the fingerprint useless for repeat-run comparison.
+
+    Two runs of the same agent on the same input with the same model
+    produce the same fingerprint iff they took the same tool calls with
+    the same inputs and produced the same LLM text. Comparing fingerprints
+    across runs is therefore a cheap exact-reproducibility check; the
+    score is 1.0 when a fingerprint was computed, 0.0 for an empty trace.
+    """
+    if not session_trace:
+        return 0.0, "No trace data available for run fingerprint", {}
+
+    canonical: list[dict[str, Any]] = []
+    llm_calls = 0
+    tool_calls = 0
+    tool_sequence: list[str] = []
+    output_texts: list[str] = []
+
+    for span in session_trace:
+        if not isinstance(span, dict):
+            continue
+        name = str(span.get("name", ""))
+        attrs = span.get("attributes", {}) or {}
+        if not isinstance(attrs, dict):
+            attrs = {}
+        span_kind = str(
+            attrs.get("openinference.span.kind")
+            or attrs.get("span_kind") or "")
+        model = str(
+            attrs.get("llm.model_name")
+            or attrs.get("gen_ai.request.model") or "")
+        status = span.get("status")
+        status_str = ""
+        if isinstance(status, dict):
+            status_str = str(status.get("code") or status.get("status_code") or "")
+        elif status is not None:
+            status_str = str(status)
+
+        tool_name = ""
+        tool_input: Any = ""
+        if name.startswith(("execute_tool ", "tool.")) or "tool_call" in name or span_kind.upper() == "TOOL":
+            tool_calls += 1
+            tool_name = str(
+                attrs.get("tool.name")
+                or attrs.get("gen_ai.tool.name")
+                or (name.replace("execute_tool ", "").replace("tool.", "").strip()))
+            tool_sequence.append(tool_name)
+            tool_input = attrs.get("tool.input") or attrs.get("input.value") or ""
+
+        llm_text = ""
+        llm_response = attrs.get("gcp.vertex.agent.llm_response")
+        if llm_response:
+            llm_calls += 1
+            llm_text = _extract_llm_text(llm_response)
+            if llm_text:
+                output_texts.append(llm_text)
+
+        canonical.append({
+            "name": name,
+            "kind": span_kind,
+            "model": model,
+            "status": status_str,
+            "tool_name": tool_name,
+            "tool_input": tool_input,
+            "llm_text": llm_text,
+        })
+
+    payload = json.dumps(
+        canonical, sort_keys=True, separators=(",", ":"), default=str
+    ).encode("utf-8")
+    fingerprint = hashlib.sha256(payload).hexdigest()
+    output_hash = hashlib.sha256(
+        "\n".join(output_texts).encode("utf-8")).hexdigest()
+
+    explanation = (
+        f"Run fingerprint: {fingerprint[:12]}… "
+        f"Spans: {len(canonical)}, LLM calls: {llm_calls}, "
+        f"Tool calls: {tool_calls} [{', '.join(tool_sequence)}]. "
+        f"Compare this hash across repeat runs: identical means "
+        f"bit-identical tool calls and LLM text.")
+
+    details = {
+        "fingerprint": fingerprint,
+        "span_count": len(canonical),
+        "llm_call_count": llm_calls,
+        "tool_call_count": tool_calls,
+        "tool_sequence": tool_sequence,
+        "output_hash": output_hash,
+    }
+
+    return 1.0, explanation, details
+
+
 # Registry of all deterministic metrics
 DETERMINISTIC_METRICS = {
     "token_usage": calculate_token_usage,
@@ -778,6 +908,7 @@ DETERMINISTIC_METRICS = {
     "agent_handoffs": calculate_agent_handoffs,
     "output_density": calculate_output_density,
     "sandbox_usage": calculate_sandbox_usage,
+    "run_fingerprint": calculate_run_fingerprint,
 }
 
 
