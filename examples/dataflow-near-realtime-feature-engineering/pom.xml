@@ -32,7 +32,7 @@
 
     <bigquery.version>v2-rev20240229-2.0.0</bigquery.version>
     <google-api-client.version>2.0.0</google-api-client.version>
-    <guava.version>32.1.2-jre</guava.version>
+    <guava.version>33.7.2-jre</guava.version>
     <hamcrest.version>2.1</hamcrest.version>
     <jackson.version>2.14.1</jackson.version>
     <joda.version>2.10.10</joda.version>
