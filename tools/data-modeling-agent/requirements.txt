@@ -8,7 +8,7 @@ anyio==4.14.2
 asttokens==3.0.0
 atpublic==5.1
 attrs==25.3.0
-Authlib==1.9.0
+Authlib==1.9.1
 bigframes==2.14.0
 cachetools==5.5.2
 certifi==2025.7.14
@@ -27,7 +27,7 @@ docstring_parser==0.16
 executing==2.2.0
 Faker==37.5.3
 fastapi==0.116.1
-filelock==4.2.1
+filelock==4.3.0
 fonttools==4.59.0
 frozenlist==1.7.0
 fsspec==2025.7.0
@@ -96,7 +96,7 @@ nltk==3.10.4
 numpy==2.3.1
 oauthlib==4.0.1
 openai==1.97.0
-opentelemetry-api==1.35.0
+opentelemetry-api==1.45.2
 opentelemetry-exporter-gcp-trace==1.9.0
 opentelemetry-resourcedetector-gcp==1.9.0a0
 opentelemetry-sdk==1.35.0
@@ -106,7 +106,7 @@ pandas==2.3.1
 pandas-gbq==0.29.2
 parso==0.8.4
 pexpect==4.9.0
-pillow==11.3.0
+pillow==13.0.0
 pluggy==1.6.0
 prompt_toolkit==3.0.51
 propcache==0.3.2
