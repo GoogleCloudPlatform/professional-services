@@ -27,7 +27,7 @@ docstring_parser==0.16
 executing==2.2.0
 Faker==37.5.3
 fastapi==0.116.1
-filelock==4.2.1
+filelock==4.3.0
 fonttools==4.59.0
 frozenlist==1.7.0
 fsspec==2025.7.0
@@ -84,7 +84,7 @@ jsonschema==4.25.0
 jsonschema-specifications==2025.4.1
 jupyterlab_widgets==3.0.15
 kiwisolver==1.4.8
-litellm==1.88.6
+litellm==1.100.4
 markdown-it-py==3.0.0
 MarkupSafe==3.0.2
 matplotlib==3.10.5
