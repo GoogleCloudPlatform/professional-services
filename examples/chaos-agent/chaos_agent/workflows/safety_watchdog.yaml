@@ -1,0 +1,1715 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Static Google Cloud Workflows safety watchdog for ChaosAgent.
+# All dynamic experiment and telemetry parameters are supplied at execution time
+# via runtime JSON args (zero source-code string interpolation).
+
+main:
+  params: [args]
+  steps:
+    - init:
+        assign:
+          - empty_map: {}
+          - empty_body: {}
+          - runtime_args: '${default(args, empty_map)}'
+          - mode: '${default(map.get(runtime_args, "mode"), "scheduled_chaos")}'
+          - one_shot: '${default(map.get(runtime_args, "one_shot"), false)}'
+          - project_id: '${default(map.get(runtime_args, "project_id"), "")}'
+          - location: '${default(map.get(runtime_args, "location"), "")}'
+          - fit_api_version: '${default(map.get(runtime_args, "fit_api_version"), "v1alpha")}'
+          - experiment_name: '${default(map.get(runtime_args, "experiment_name"), "")}'
+          - template_id: '${default(map.get(runtime_args, "template_id"), "")}'
+          - template_path: '${"projects/" + project_id + "/locations/" + location + "/experimentTemplates/" + template_id}'
+          - fault_type: '${default(map.get(runtime_args, "fault_type"), "")}'
+          - reversible: '${default(map.get(runtime_args, "reversible"), false)}'
+          - scheduler_job_name: '${default(map.get(runtime_args, "scheduler_job_name"), "")}'
+          - promql_query: '${default(map.get(runtime_args, "promql_query"), "")}'
+          - metric_threshold: '${double(default(map.get(runtime_args, "metric_threshold"), default(map.get(runtime_args, "threshold"), 0.0)))}'
+          - comparison_operator: '${default(map.get(runtime_args, "comparison_operator"), ">")}'
+          - metric_name_human: '${default(map.get(runtime_args, "metric_name_human"), "metric")}'
+          - chaos_duration_seconds: '${int(default(map.get(runtime_args, "duration_seconds"), 300))}'
+          - poll_interval_seconds: '${int(default(map.get(runtime_args, "poll_interval_seconds"), 30))}'
+          - stop_timeout_seconds: '${int(default(map.get(runtime_args, "stop_timeout_seconds"), 180))}'
+          - recovery_timeout_seconds: '${int(default(map.get(runtime_args, "recovery_timeout_seconds"), 300))}'
+          - recovery_poll_interval_seconds: '${int(default(map.get(runtime_args, "recovery_poll_interval_seconds"), 20))}'
+          - prep_timeout_seconds: '${int(default(map.get(runtime_args, "prep_timeout_seconds"), 60))}'
+          - max_metric_failures: '${int(default(map.get(runtime_args, "max_metric_failures"), 2))}'
+          - rollback_triggered: false
+          - consecutive_metric_failures: 0
+          - current_value: 0.0
+          - post_value: 0.0
+          - threshold_breached: false
+          - total_polls: 0
+          - prep_poll_attempts: 1
+          - recovery_max_attempts: 1
+          - recovery_attempts_used: 0
+          - recovery_done: false
+          - recovery_verified: false
+          - recovery_last_status: "telemetry_error"
+          - recovery_last_error: ""
+          - recovery_fail_msg: ""
+          - telemetry_break: false
+          - telemetry_continue: false
+          - stop_res: {}
+          - alert_stop_res: {}
+          - cleanup_res: {}
+          - cleanup_status: ""
+          - cleanup_deleted: false
+          - nonrev_state: ""
+          - nonrev_completed: false
+    - validate_identity_args:
+        switch:
+          - condition: '${project_id == "" or location == "" or experiment_name == ""}'
+            raise:
+              code: "INVALID_WORKFLOW_ARGS"
+              message: "Runtime args must specify non-empty project_id, location, and experiment_name."
+    - check_execution_mode:
+        switch:
+          - condition: '${mode == "alert_rollback"}'
+            steps:
+              - log_alert_push_rollback:
+                  call: sys.log
+                  args:
+                    severity: "WARNING"
+                    text: '${"Out-of-band alert_rollback received for " + experiment_name + " (fault_type=" + fault_type + ", reversible=" + string(reversible) + ")."}'
+              - rollback_on_alert_push:
+                  call: stop_and_delete_experiment
+                  args:
+                    project_id: '${project_id}'
+                    location: '${location}'
+                    fit_api_version: '${fit_api_version}'
+                    experiment_name: '${experiment_name}'
+                    delete_after_stop: '${one_shot}'
+                    strict_errors: true
+                    stop_timeout_seconds: '${stop_timeout_seconds}'
+                  result: alert_stop_res
+              - extract_alert_stop_result:
+                  assign:
+                    - alert_stop_issued: '${default(map.get(alert_stop_res, "stop_issued"), false)}'
+                    - alert_initial_state: '${default(map.get(alert_stop_res, "initial_state"), "")}'
+                    - alert_status: '${default(map.get(alert_stop_res, "status"), "")}'
+                    - alert_deleted: '${default(map.get(alert_stop_res, "deleted"), false)}'
+                    - alert_del_note: "not deleted"
+              - format_alert_del_note:
+                  switch:
+                    - condition: '${alert_deleted == true}'
+                      steps:
+                        - set_alert_del_note_deleted:
+                            assign:
+                              - alert_del_note: "deleted"
+              - pause_on_alert_push_one_shot:
+                  switch:
+                    - condition: '${one_shot}'
+                      steps:
+                        - call_pause_on_alert_push:
+                            call: pause_one_shot_scheduler_job
+                            args:
+                              scheduler_job_name: '${scheduler_job_name}'
+              - return_alert_push:
+                  switch:
+                    - condition: '${alert_status == "already_absent" and alert_stop_issued == true and reversible == true}'
+                      return: "Experiment rolled back via external alert_rollback push (active fault stopped; resource was subsequently absent (404) before delete)."
+                    - condition: '${alert_status == "already_absent" and alert_stop_issued == true and fault_type == "cloudSqlFailover"}'
+                      return: "FIT experiment cancelled/stopped via external alert_rollback push (resource was subsequently absent (404) before delete; non-reverting cloudSqlFailover: does NOT automatically fail back primary zone; manual failback required)."
+                    - condition: '${alert_status == "already_absent" and alert_stop_issued == true}'
+                      return: "FIT experiment stopped via external alert_rollback push (resource was subsequently absent (404) before delete; non-reverting or untyped fault: manual verification or remediation may be required)."
+                    - condition: '${alert_status == "already_absent" and alert_initial_state == ""}'
+                      return: "Out-of-band alert_rollback received, but experiment was already absent (404); no :stop issued."
+                    - condition: '${alert_status == "already_absent"}'
+                      return: '${"Out-of-band alert_rollback received, but experiment became absent (404; initial state: " + alert_initial_state + "); no :stop issued."}'
+                    - condition: '${not alert_stop_issued and alert_initial_state == "REVERTING" and reversible == true}'
+                      return: '${"Out-of-band alert_rollback received while experiment was already REVERTING; no :stop issued, waited for COMPLETED (resource " + alert_del_note + "). Verify target health manually."}'
+                    - condition: '${not alert_stop_issued and alert_initial_state == "REVERTING" and fault_type == "cloudSqlFailover"}'
+                      return: '${"Out-of-band alert_rollback received while non-reverting cloudSqlFailover experiment was already REVERTING; no :stop issued, waited for COMPLETED (resource " + alert_del_note + "; does NOT automatically fail back primary zone; manual failback required)."}'
+                    - condition: '${not alert_stop_issued and alert_initial_state == "REVERTING"}'
+                      return: '${"Out-of-band alert_rollback received while non-reverting or untyped fault experiment was already REVERTING; no :stop issued, waited for COMPLETED (resource " + alert_del_note + "; manual verification or remediation may be required)."}'
+                    - condition: '${not alert_stop_issued and alert_initial_state in ["PREPARING", "PREPARED", "INJECTING", "INJECTED"] and reversible == true}'
+                      return: '${"Out-of-band alert_rollback received during state transition (initial state: " + alert_initial_state + "); :stop returned HTTP 400 (experiment was already REVERTING or COMPLETED; resource " + alert_del_note + "). Verify target health manually."}'
+                    - condition: '${not alert_stop_issued and alert_initial_state in ["PREPARING", "PREPARED", "INJECTING", "INJECTED"] and fault_type == "cloudSqlFailover"}'
+                      return: '${"Out-of-band alert_rollback received during state transition for non-reverting cloudSqlFailover (initial state: " + alert_initial_state + "); :stop returned HTTP 400 (experiment was already REVERTING or COMPLETED; resource " + alert_del_note + "; does NOT automatically fail back primary zone; manual failback required)."}'
+                    - condition: '${not alert_stop_issued and alert_initial_state in ["PREPARING", "PREPARED", "INJECTING", "INJECTED"]}'
+                      return: '${"Out-of-band alert_rollback received during state transition for non-reverting or untyped fault (initial state: " + alert_initial_state + "); :stop returned HTTP 400 (experiment was already REVERTING or COMPLETED; resource " + alert_del_note + "; manual verification or remediation may be required)."}'
+                    - condition: '${not alert_stop_issued and reversible == true}'
+                      return: '${"Out-of-band alert_rollback received after experiment was already COMPLETED; no :stop issued (resource " + alert_del_note + "). Verify target health manually."}'
+                    - condition: '${not alert_stop_issued and fault_type == "cloudSqlFailover"}'
+                      return: '${"Out-of-band alert_rollback received after non-reverting cloudSqlFailover experiment was already COMPLETED; no :stop issued (resource " + alert_del_note + "; does NOT automatically fail back primary zone; manual failback required)."}'
+                    - condition: '${not alert_stop_issued}'
+                      return: '${"Out-of-band alert_rollback received after non-reverting or untyped fault experiment was already COMPLETED; no :stop issued (resource " + alert_del_note + "; manual verification or remediation may be required)."}'
+                    - condition: '${reversible == true}'
+                      return: '${"Experiment rolled back immediately via external alert_rollback push (active fault stopped; resource " + alert_del_note + ")."}'
+                    - condition: '${fault_type == "cloudSqlFailover"}'
+                      return: '${"FIT experiment cancelled/stopped via external alert_rollback push (resource " + alert_del_note + "; non-reverting cloudSqlFailover: does NOT automatically fail back primary zone; manual failback required)."}'
+                    - condition: '${true}'
+                      return: '${"FIT experiment stopped via external alert_rollback push (resource " + alert_del_note + "; non-reverting or untyped fault: manual verification or remediation may be required)."}'
+    - validate_runtime_args:
+        switch:
+          - condition: '${promql_query == ""}'
+            raise:
+              code: "INVALID_WORKFLOW_ARGS"
+              message: "Runtime args must specify a non-empty promql_query."
+          - condition: '${not (comparison_operator in [">", ">=", "<", "<="])}'
+            raise:
+              code: "INVALID_COMPARISON_OPERATOR"
+              message: '${"Unsupported comparison_operator: " + string(comparison_operator)}'
+          - condition: '${poll_interval_seconds <= 0 or chaos_duration_seconds < poll_interval_seconds}'
+            raise:
+              code: "INVALID_WORKFLOW_ARGS"
+              message: '${"Invalid timing args: poll_interval_seconds=" + string(poll_interval_seconds) + ", duration_seconds=" + string(chaos_duration_seconds)}'
+          - condition: '${stop_timeout_seconds <= 0 or prep_timeout_seconds <= 0 or max_metric_failures < 1}'
+            raise:
+              code: "INVALID_WORKFLOW_ARGS"
+              message: "stop_timeout_seconds, prep_timeout_seconds, and max_metric_failures must be positive."
+    - compute_loop_bounds:
+        assign:
+          - total_polls: '${int(chaos_duration_seconds / poll_interval_seconds)}'
+          - prep_poll_attempts: '${int((prep_timeout_seconds + 1) / 2)}'
+    - normalize_loop_bounds:
+        switch:
+          - condition: '${total_polls < 1}'
+            raise:
+              code: "INVALID_WORKFLOW_ARGS"
+              message: '${"Computed total_polls=" + string(total_polls) + " must be >= 1."}'
+          - condition: '${prep_poll_attempts < 1}'
+            steps:
+              - clamp_prep_poll_attempts:
+                  assign:
+                    - prep_poll_attempts: 1
+    - clamp_recovery_timeout:
+        switch:
+          - condition: '${recovery_timeout_seconds < 0}'
+            steps:
+              - set_min_recovery_timeout:
+                  assign:
+                    - recovery_timeout_seconds: 0
+          - condition: '${recovery_timeout_seconds > 1800}'
+            steps:
+              - set_max_recovery_timeout:
+                  assign:
+                    - recovery_timeout_seconds: 1800
+    - clamp_recovery_poll_interval:
+        switch:
+          - condition: '${recovery_poll_interval_seconds < 1}'
+            steps:
+              - set_min_recovery_poll_interval:
+                  assign:
+                    - recovery_poll_interval_seconds: 1
+          - condition: '${recovery_poll_interval_seconds > 300}'
+            steps:
+              - set_max_recovery_poll_interval:
+                  assign:
+                    - recovery_poll_interval_seconds: 300
+    - compute_recovery_max_attempts:
+        switch:
+          - condition: '${recovery_timeout_seconds == 0}'
+            steps:
+              - set_single_recovery_attempt:
+                  assign:
+                    - recovery_max_attempts: 1
+          - condition: '${true}'
+            steps:
+              - calc_recovery_attempts:
+                  assign:
+                    - recovery_max_attempts: '${1 + int((recovery_timeout_seconds + recovery_poll_interval_seconds - 1) / recovery_poll_interval_seconds)}'
+    - cap_recovery_max_attempts:
+        switch:
+          - condition: '${recovery_max_attempts < 1}'
+            steps:
+              - set_floor_recovery_attempts:
+                  assign:
+                    - recovery_max_attempts: 1
+          - condition: '${recovery_max_attempts > 120}'
+            steps:
+              - set_ceil_recovery_attempts:
+                  assign:
+                    - recovery_max_attempts: 120
+    - steady_state_before:
+        try:
+          steps:
+            - query_preflight_metric:
+                call: query_promql_scalar
+                args:
+                  project_id: '${project_id}'
+                  promql_query: '${promql_query}'
+                result: current_value
+            - eval_preflight_threshold:
+                call: evaluate_threshold
+                args:
+                  value: '${current_value}'
+                  threshold: '${metric_threshold}'
+                  operator: '${comparison_operator}'
+                result: threshold_breached
+            - evaluate_preflight_hypothesis:
+                switch:
+                  - condition: '${threshold_breached}'
+                    steps:
+                      - log_preflight_breach:
+                          call: sys.log
+                          args:
+                            severity: "WARNING"
+                            text: '${"Pre-flight steady-state violated (" + metric_name_human + " at " + string(current_value) + "). Aborting."}'
+                      - disarm_one_shot_on_preflight_breach:
+                          switch:
+                            - condition: '${one_shot}'
+                              steps:
+                                - call_disarm_breach:
+                                    call: stop_and_delete_experiment
+                                    args:
+                                      project_id: '${project_id}'
+                                      location: '${location}'
+                                      fit_api_version: '${fit_api_version}'
+                                      experiment_name: '${experiment_name}'
+                                      delete_after_stop: true
+                                      strict_errors: false
+                                      stop_timeout_seconds: '${stop_timeout_seconds}'
+                                - call_pause_on_breach:
+                                    call: pause_one_shot_scheduler_job
+                                    args:
+                                      scheduler_job_name: '${scheduler_job_name}'
+                      - return_preflight_breach:
+                          return: "Experiment aborted before fault injection: pre-flight steady-state hypothesis failed."
+        except:
+          as: preflight_err
+          steps:
+            - log_preflight_telemetry_error:
+                call: sys.log
+                args:
+                  severity: "WARNING"
+                  text: '${"Pre-flight telemetry unavailable for " + metric_name_human + " (" + default(map.get(preflight_err, "message"), json.encode_to_string(preflight_err)) + "). Failing CLOSED."}'
+            - disarm_one_shot_on_preflight_error:
+                switch:
+                  - condition: '${one_shot}'
+                    steps:
+                      - call_disarm_error:
+                          call: stop_and_delete_experiment
+                          args:
+                            project_id: '${project_id}'
+                            location: '${location}'
+                            fit_api_version: '${fit_api_version}'
+                            experiment_name: '${experiment_name}'
+                            delete_after_stop: true
+                            strict_errors: false
+                            stop_timeout_seconds: '${stop_timeout_seconds}'
+                      - call_pause_on_preflight_error:
+                          call: pause_one_shot_scheduler_job
+                          args:
+                            scheduler_job_name: '${scheduler_job_name}'
+            - return_preflight_telemetry_failure:
+                return: "Experiment aborted before fault injection: pre-flight telemetry unavailable (fail-closed)."
+    - prepare_one_shot_experiment:
+        switch:
+          - condition: '${one_shot}'
+            steps:
+              - init_one_shot_prep:
+                  assign:
+                    - one_shot_prepared: false
+                    - one_shot_state: ""
+              - wait_for_one_shot_prepared:
+                  for:
+                    value: os_prep_attempt
+                    range: '${[1, prep_poll_attempts]}'
+                    steps:
+                      - fetch_one_shot_prep_state:
+                          try:
+                            steps:
+                              - get_one_shot_prep_exp:
+                                  call: http.get
+                                  args:
+                                    url: '${"https://faulttesting.googleapis.com/" + fit_api_version + "/projects/" + project_id + "/locations/" + location + "/experiments/" + experiment_name}'
+                                    auth:
+                                      type: OAuth2
+                                  result: one_shot_prep_res
+                              - assign_one_shot_prep_state:
+                                  assign:
+                                    - one_shot_state: '${default(map.get(one_shot_prep_res, ["body", "state"]), "")}'
+                          except:
+                            as: os_prep_err
+                            steps:
+                              - classify_one_shot_prep_err:
+                                  assign:
+                                    - os_prep_code: '${default(map.get(os_prep_err, "code"), 0)}'
+                              - handle_one_shot_prep_err:
+                                  switch:
+                                    - condition: '${os_prep_code == 404 and scheduler_job_name != ""}'
+                                      steps:
+                                        - pause_absent_one_shot_prep:
+                                            call: pause_one_shot_scheduler_job
+                                            args:
+                                              scheduler_job_name: '${scheduler_job_name}'
+                                        - log_absent_one_shot_prep:
+                                            call: sys.log
+                                            args:
+                                              severity: "INFO"
+                                              text: '${"Scheduled one-shot experiment " + experiment_name + " is absent (404); assuming completed or disarmed."}'
+                                        - return_absent_one_shot_prep:
+                                            return: "One-shot experiment already completed or disarmed (absent); skipping execution."
+                                    - condition: '${os_prep_code in [429, 500, 502, 503, 504] and os_prep_attempt < prep_poll_attempts}'
+                                      steps:
+                                        - log_transient_one_shot_prep_err:
+                                            call: sys.log
+                                            args:
+                                              severity: "WARNING"
+                                              text: '${"Transient GET error (" + string(os_prep_code) + ") waiting for one-shot experiment " + experiment_name + ": " + default(map.get(os_prep_err, "message"), json.encode_to_string(os_prep_err))}'
+                                        - mark_transient_one_shot_prep:
+                                            assign:
+                                              - one_shot_state: "TRANSIENT_ERROR"
+                                    - condition: '${true}'
+                                      raise: '${os_prep_err}'
+                      - evaluate_one_shot_prep_state:
+                          switch:
+                            - condition: '${one_shot_state == "PREPARED"}'
+                              steps:
+                                - mark_one_shot_prepared:
+                                    assign:
+                                      - one_shot_prepared: true
+                                    next: break
+                            - condition: '${one_shot_state == "COMPLETED"}'
+                              steps:
+                                - pause_completed_one_shot_prep:
+                                    call: pause_one_shot_scheduler_job
+                                    args:
+                                      scheduler_job_name: '${scheduler_job_name}'
+                                - log_completed_one_shot_prep:
+                                    call: sys.log
+                                    args:
+                                      severity: "INFO"
+                                      text: '${"One-shot experiment " + experiment_name + " is already COMPLETED; skipping execution."}'
+                                - return_completed_one_shot_prep:
+                                    return: "One-shot experiment already completed; skipping execution."
+                            - condition: '${one_shot_state in ["INJECTING", "INJECTED", "REVERTING"]}'
+                              steps:
+                                - log_active_one_shot_skip:
+                                    call: sys.log
+                                    args:
+                                      severity: "WARNING"
+                                      text: '${"One-shot experiment " + experiment_name + " is already active (" + one_shot_state + "); skipping duplicate start."}'
+                                - return_active_one_shot_skip:
+                                    return: "One-shot experiment already active or reverting; skipping duplicate start."
+                            - condition: '${one_shot_state in ["PREPARING", "TRANSIENT_ERROR"]}'
+                              steps:
+                                - sleep_one_shot_prep:
+                                    call: sys.sleep
+                                    args:
+                                      seconds: 2
+                            - condition: '${true}'
+                              steps:
+                                - disarm_unexpected_one_shot_state:
+                                    call: stop_and_delete_experiment
+                                    args:
+                                      project_id: '${project_id}'
+                                      location: '${location}'
+                                      fit_api_version: '${fit_api_version}'
+                                      experiment_name: '${experiment_name}'
+                                      delete_after_stop: true
+                                      strict_errors: false
+                                      stop_timeout_seconds: '${stop_timeout_seconds}'
+                                - pause_unexpected_one_shot_state:
+                                    call: pause_one_shot_scheduler_job
+                                    args:
+                                      scheduler_job_name: '${scheduler_job_name}'
+                                - raise_unexpected_one_shot_state:
+                                    raise:
+                                      code: "ONE_SHOT_UNEXPECTED_STATE"
+                                      message: '${"One-shot experiment " + experiment_name + " entered unexpected state: " + one_shot_state}'
+              - verify_one_shot_prepared:
+                  switch:
+                    - condition: '${not one_shot_prepared}'
+                      steps:
+                        - disarm_timed_out_one_shot:
+                            call: stop_and_delete_experiment
+                            args:
+                              project_id: '${project_id}'
+                              location: '${location}'
+                              fit_api_version: '${fit_api_version}'
+                              experiment_name: '${experiment_name}'
+                              delete_after_stop: true
+                              strict_errors: false
+                              stop_timeout_seconds: '${stop_timeout_seconds}'
+                        - pause_timed_out_one_shot:
+                            call: pause_one_shot_scheduler_job
+                            args:
+                              scheduler_job_name: '${scheduler_job_name}'
+                        - raise_one_shot_prep_timeout:
+                            raise:
+                              code: "ONE_SHOT_PREP_TIMEOUT"
+                              message: '${"One-shot experiment " + experiment_name + " did not reach PREPARED within " + string(prep_poll_attempts) + " attempts (last state: " + one_shot_state + ")."}'
+    - start_experiment:
+        try:
+          steps:
+            - invoke_start:
+                call: http.post
+                args:
+                  url: '${"https://faulttesting.googleapis.com/" + fit_api_version + "/projects/" + project_id + "/locations/" + location + "/experiments/" + experiment_name + ":start"}'
+                  auth:
+                    type: OAuth2
+                  body: '${empty_body}'
+                result: start_response
+        except:
+          as: start_err
+          steps:
+            - check_one_shot_guard:
+                switch:
+                  - condition: '${one_shot}'
+                    steps:
+                      - inspect_one_shot_state:
+                          try:
+                            steps:
+                              - get_one_shot_exp:
+                                  call: http.get
+                                  args:
+                                    url: '${"https://faulttesting.googleapis.com/" + fit_api_version + "/projects/" + project_id + "/locations/" + location + "/experiments/" + experiment_name}'
+                                    auth:
+                                      type: OAuth2
+                                  result: one_shot_exp_res
+                              - check_one_shot_completed:
+                                  switch:
+                                    - condition: '${default(map.get(one_shot_exp_res, ["body", "state"]), "") == "COMPLETED"}'
+                                      steps:
+                                        - pause_completed_one_shot_scheduler:
+                                            call: pause_one_shot_scheduler_job
+                                            args:
+                                              scheduler_job_name: '${scheduler_job_name}'
+                                        - log_one_shot_completed:
+                                            call: sys.log
+                                            args:
+                                              severity: "INFO"
+                                              text: '${"One-shot experiment " + experiment_name + " is already COMPLETED; skipping recreation."}'
+                                        - return_one_shot_completed:
+                                            return: "One-shot experiment already completed; skipping execution."
+                          except:
+                            as: one_shot_get_err
+                            steps:
+                              - check_one_shot_get_404:
+                                  switch:
+                                    - condition: '${default(map.get(one_shot_get_err, "code"), 0) == 404 and scheduler_job_name != ""}'
+                                      steps:
+                                        - pause_absent_one_shot_after_start_err:
+                                            call: pause_one_shot_scheduler_job
+                                            args:
+                                              scheduler_job_name: '${scheduler_job_name}'
+                                        - log_absent_one_shot_after_start_err:
+                                            call: sys.log
+                                            args:
+                                              severity: "INFO"
+                                              text: '${"Scheduled one-shot experiment " + experiment_name + " is absent (404) after :start error; assuming already completed or disarmed."}'
+                                        - return_absent_one_shot_after_start_err:
+                                            return: "One-shot experiment already completed or disarmed (absent); skipping execution."
+                              - log_one_shot_get_err:
+                                  call: sys.log
+                                  args:
+                                    severity: "ERROR"
+                                    text: '${"Failed to verify one-shot experiment state after :start error: " + default(map.get(one_shot_get_err, "message"), json.encode_to_string(one_shot_get_err))}'
+                      - disarm_failed_one_shot_start:
+                          call: stop_and_delete_experiment
+                          args:
+                            project_id: '${project_id}'
+                            location: '${location}'
+                            fit_api_version: '${fit_api_version}'
+                            experiment_name: '${experiment_name}'
+                            delete_after_stop: true
+                            strict_errors: false
+                            stop_timeout_seconds: '${stop_timeout_seconds}'
+                      - pause_failed_one_shot_start:
+                          call: pause_one_shot_scheduler_job
+                          args:
+                            scheduler_job_name: '${scheduler_job_name}'
+                      - reraise_one_shot_start_error:
+                          raise: '${start_err}'
+            - init_recurring_recovery_state:
+                assign:
+                  - existing_state: ""
+            - inspect_recurring_existing_state:
+                try:
+                  steps:
+                    - get_existing_exp_state:
+                        call: http.get
+                        args:
+                          url: '${"https://faulttesting.googleapis.com/" + fit_api_version + "/projects/" + project_id + "/locations/" + location + "/experiments/" + experiment_name}'
+                          auth:
+                            type: OAuth2
+                        result: existing_exp_res
+                    - record_existing_state:
+                        assign:
+                          - existing_state: '${default(map.get(existing_exp_res, ["body", "state"]), "")}'
+                except:
+                  as: inspect_err
+                  steps:
+                    - check_inspect_err_code:
+                        switch:
+                          - condition: '${default(map.get(inspect_err, "code"), 0) != 404}'
+                            raise: '${inspect_err}'
+                    - mark_existing_absent:
+                        assign:
+                          - existing_state: "ABSENT"
+                    - log_inspect_note:
+                        call: sys.log
+                        args:
+                          severity: "INFO"
+                          text: '${"Existing experiment absent before recurring create: " + default(map.get(inspect_err, "message"), json.encode_to_string(inspect_err))}'
+            - route_recurring_recovery:
+                switch:
+                  - condition: '${existing_state in ["INJECTING", "INJECTED", "REVERTING"]}'
+                    steps:
+                      - log_overlap_abort:
+                          call: sys.log
+                          args:
+                            severity: "WARNING"
+                            text: '${"Overlapping cron run detected while " + experiment_name + " is active (" + existing_state + "); skipping."}'
+                      - return_overlap_abort:
+                          return: "Experiment already active in overlapping run; skipping concurrent execution."
+                  - condition: '${existing_state == "PREPARING"}'
+                    steps:
+                      - wait_existing_preparing:
+                          call: wait_for_recurring_prepared
+                          args:
+                            project_id: '${project_id}'
+                            location: '${location}'
+                            fit_api_version: '${fit_api_version}'
+                            experiment_name: '${experiment_name}'
+                            prep_poll_attempts: '${prep_poll_attempts}'
+                            stop_timeout_seconds: '${stop_timeout_seconds}'
+                  - condition: '${existing_state == "PREPARED"}'
+                    steps:
+                      - mark_existing_recurring_prepared:
+                          assign:
+                            - recurring_prepared: true
+                      - log_existing_prepared:
+                          call: sys.log
+                          args:
+                            severity: "INFO"
+                            text: '${"Recurring experiment " + experiment_name + " is already PREPARED; proceeding to :start."}'
+                  - condition: '${existing_state in ["COMPLETED", "ABSENT"]}'
+                    steps:
+                      - cleanup_completed_recurring:
+                          switch:
+                            - condition: '${existing_state == "COMPLETED"}'
+                              steps:
+                                - delete_old_experiment:
+                                    call: stop_and_delete_experiment
+                                    args:
+                                      project_id: '${project_id}'
+                                      location: '${location}'
+                                      fit_api_version: '${fit_api_version}'
+                                      experiment_name: '${experiment_name}'
+                                      delete_after_stop: true
+                                      strict_errors: true
+                                      stop_timeout_seconds: '${stop_timeout_seconds}'
+                      - create_recurring_experiment:
+                          call: http.post
+                          args:
+                            url: '${"https://faulttesting.googleapis.com/" + fit_api_version + "/projects/" + project_id + "/locations/" + location + "/experiments?experimentId=" + experiment_name}'
+                            auth:
+                              type: OAuth2
+                            body:
+                              experimentTemplate: '${template_path}'
+                          result: create_resp
+                      - wait_created_recurring_prepared:
+                          call: wait_for_recurring_prepared
+                          args:
+                            project_id: '${project_id}'
+                            location: '${location}'
+                            fit_api_version: '${fit_api_version}'
+                            experiment_name: '${experiment_name}'
+                            prep_poll_attempts: '${prep_poll_attempts}'
+                            stop_timeout_seconds: '${stop_timeout_seconds}'
+                  - condition: '${true}'
+                    raise: '${start_err}'
+            - invoke_recurring_start:
+                call: http.post
+                args:
+                  url: '${"https://faulttesting.googleapis.com/" + fit_api_version + "/projects/" + project_id + "/locations/" + location + "/experiments/" + experiment_name + ":start"}'
+                  auth:
+                    type: OAuth2
+                  body: '${empty_body}'
+                result: start_response
+    - monitored_chaos_guard:
+        try:
+          steps:
+            - route_fault_monitoring_mode:
+                switch:
+                  - condition: '${reversible == true}'
+                    steps:
+                      - polling_loop:
+                          for:
+                            value: i
+                            range: '${[1, total_polls]}'
+                            steps:
+                              - wait_interval:
+                                  call: sys.sleep
+                                  args:
+                                    seconds: '${poll_interval_seconds}'
+                              - reset_poll_flags:
+                                  assign:
+                                    - telemetry_break: false
+                                    - telemetry_continue: false
+                                    - threshold_breached: false
+                              - poll_and_evaluate_metric:
+                                  try:
+                                    steps:
+                                      - get_metric_value:
+                                          call: query_promql_scalar
+                                          args:
+                                            project_id: '${project_id}'
+                                            promql_query: '${promql_query}'
+                                          result: current_value
+                                      - reset_metric_failures:
+                                          assign:
+                                            - consecutive_metric_failures: 0
+                                  except:
+                                    as: metric_err
+                                    steps:
+                                      - increment_metric_failure:
+                                          assign:
+                                            - consecutive_metric_failures: '${consecutive_metric_failures + 1}'
+                                            - telemetry_continue: true
+                                      - log_metric_error:
+                                          call: sys.log
+                                          args:
+                                            severity: "WARNING"
+                                            text: '${"Could not retrieve " + metric_name_human + " metric (failure " + string(consecutive_metric_failures) + "): " + default(map.get(metric_err, "message"), json.encode_to_string(metric_err))}'
+                                      - check_telemetry_failure_limit:
+                                          switch:
+                                            - condition: '${consecutive_metric_failures >= max_metric_failures}'
+                                              steps:
+                                                - rollback_on_telemetry_loss:
+                                                    call: stop_and_delete_experiment
+                                                    args:
+                                                      project_id: '${project_id}'
+                                                      location: '${location}'
+                                                      fit_api_version: '${fit_api_version}'
+                                                      experiment_name: '${experiment_name}'
+                                                      delete_after_stop: '${one_shot}'
+                                                      strict_errors: true
+                                                      stop_timeout_seconds: '${stop_timeout_seconds}'
+                                                    result: stop_res
+                                                - mark_telemetry_rollback:
+                                                    assign:
+                                                      - rollback_triggered: true
+                                                      - telemetry_break: true
+                              - handle_telemetry_loop_control:
+                                  switch:
+                                    - condition: '${telemetry_break}'
+                                      next: break
+                                    - condition: '${telemetry_continue}'
+                                      next: continue
+                              - eval_rollback_threshold:
+                                  call: evaluate_threshold
+                                  args:
+                                    value: '${current_value}'
+                                    threshold: '${metric_threshold}'
+                                    operator: '${comparison_operator}'
+                                  result: threshold_breached
+                              - check_rollback_condition:
+                                  switch:
+                                    - condition: '${threshold_breached}'
+                                      steps:
+                                        - log_rollback:
+                                            call: sys.log
+                                            args:
+                                              severity: "WARNING"
+                                              text: '${metric_name_human + " threshold violated at " + string(current_value) + ". Stopping active reversible fault."}'
+                                        - rollback_experiment:
+                                            call: stop_and_delete_experiment
+                                            args:
+                                              project_id: '${project_id}'
+                                              location: '${location}'
+                                              fit_api_version: '${fit_api_version}'
+                                              experiment_name: '${experiment_name}'
+                                              delete_after_stop: '${one_shot}'
+                                              strict_errors: true
+                                              stop_timeout_seconds: '${stop_timeout_seconds}'
+                                            result: stop_res
+                                        - set_rollback_state:
+                                            assign:
+                                              - rollback_triggered: true
+                                            next: break
+                  - condition: '${true}'
+                    steps:
+                      - log_non_reverting_wait:
+                          call: sys.log
+                          args:
+                            severity: "INFO"
+                            text: '${"Non-reverting or untyped fault (" + fault_type + "): skipping mid-flight PromQL rollback and awaiting COMPLETED for " + experiment_name + "."}'
+                      - wait_non_reverting_completion_loop:
+                          for:
+                            value: nonrev_i
+                            range: '${[1, total_polls]}'
+                            steps:
+                              - sleep_non_reverting_poll:
+                                  call: sys.sleep
+                                  args:
+                                    seconds: '${poll_interval_seconds}'
+                              - fetch_non_reverting_state:
+                                  try:
+                                    steps:
+                                      - get_non_reverting_exp:
+                                          call: http.get
+                                          args:
+                                            url: '${"https://faulttesting.googleapis.com/" + fit_api_version + "/projects/" + project_id + "/locations/" + location + "/experiments/" + experiment_name}'
+                                            auth:
+                                              type: OAuth2
+                                          result: nonrev_res
+                                      - assign_non_reverting_state:
+                                          assign:
+                                            - nonrev_state: '${default(map.get(nonrev_res, ["body", "state"]), "")}'
+                                  except:
+                                    as: nonrev_err
+                                    steps:
+                                      - classify_non_reverting_err:
+                                          assign:
+                                            - nonrev_code: '${default(map.get(nonrev_err, "code"), 0)}'
+                                      - handle_non_reverting_err:
+                                          switch:
+                                            - condition: '${nonrev_code == 404}'
+                                              steps:
+                                                - mark_non_reverting_absent:
+                                                    assign:
+                                                      - nonrev_state: "ABSENT"
+                                            - condition: '${nonrev_code in [429, 500, 502, 503, 504] and nonrev_i < total_polls}'
+                                              steps:
+                                                - log_transient_non_reverting_err:
+                                                    call: sys.log
+                                                    args:
+                                                      severity: "WARNING"
+                                                      text: '${"Transient GET error (" + string(nonrev_code) + ") awaiting COMPLETED for non-reverting experiment " + experiment_name + ": " + default(map.get(nonrev_err, "message"), json.encode_to_string(nonrev_err))}'
+                                                - mark_transient_non_reverting:
+                                                    assign:
+                                                      - nonrev_state: "TRANSIENT_ERROR"
+                                            - condition: '${true}'
+                                              raise: '${nonrev_err}'
+                              - check_non_reverting_state:
+                                  switch:
+                                    - condition: '${nonrev_state in ["COMPLETED", "ABSENT"]}'
+                                      steps:
+                                        - mark_non_reverting_done:
+                                            assign:
+                                              - nonrev_completed: true
+                                            next: break
+                      - check_non_reverting_poll_expired:
+                          switch:
+                            - condition: '${not nonrev_completed}'
+                              steps:
+                                - log_non_reverting_poll_expired:
+                                    call: sys.log
+                                    args:
+                                      severity: "WARNING"
+                                      text: '${"Non-reverting or untyped experiment " + experiment_name + " did not reach COMPLETED within " + string(total_polls) + " polls (last state: " + nonrev_state + "); proceeding to cleanup and post-experiment check."}'
+        except:
+          as: loop_crash_err
+          steps:
+            - emergency_cleanup_on_crash:
+                try:
+                  steps:
+                    - call_crash_rollback:
+                        call: stop_and_delete_experiment
+                        args:
+                          project_id: '${project_id}'
+                          location: '${location}'
+                          fit_api_version: '${fit_api_version}'
+                          experiment_name: '${experiment_name}'
+                          delete_after_stop: '${one_shot}'
+                          strict_errors: true
+                          stop_timeout_seconds: '${stop_timeout_seconds}'
+                    - pause_on_crash_one_shot:
+                        switch:
+                          - condition: '${one_shot}'
+                            steps:
+                              - call_pause_on_crash:
+                                  call: pause_one_shot_scheduler_job
+                                  args:
+                                    scheduler_job_name: '${scheduler_job_name}'
+                except:
+                  as: crash_cleanup_err
+                  steps:
+                    - log_crash_cleanup_err:
+                        call: sys.log
+                        args:
+                          severity: "ERROR"
+                          text: '${"Emergency cleanup note: " + default(map.get(crash_cleanup_err, "message"), json.encode_to_string(crash_cleanup_err))}'
+            - reraise_loop_crash:
+                raise: '${loop_crash_err}'
+    - check_rollback_state:
+        switch:
+          - condition: '${rollback_triggered}'
+            steps:
+              - pause_on_rollback_one_shot:
+                  switch:
+                    - condition: '${one_shot}'
+                      steps:
+                        - call_pause_on_rollback:
+                            call: pause_one_shot_scheduler_job
+                            args:
+                              scheduler_job_name: '${scheduler_job_name}'
+              - extract_rollback_stop_result:
+                  assign:
+                    - stop_issued_flag: '${default(map.get(stop_res, "stop_issued"), false) == true}'
+                    - stop_initial_state: '${default(map.get(stop_res, "initial_state"), "")}'
+                    - stop_status: '${default(map.get(stop_res, "status"), "")}'
+                    - stop_deleted: '${default(map.get(stop_res, "deleted"), false)}'
+                    - stop_del_note: "not deleted"
+                    - stop_init_label: "ABSENT"
+              - format_rollback_stop_notes:
+                  switch:
+                    - condition: '${stop_deleted == true}'
+                      steps:
+                        - set_stop_del_note_deleted:
+                            assign:
+                              - stop_del_note: "deleted"
+              - format_rollback_init_label:
+                  switch:
+                    - condition: '${stop_initial_state != ""}'
+                      steps:
+                        - set_stop_init_label:
+                            assign:
+                              - stop_init_label: '${stop_initial_state}'
+              - return_rollback_complete:
+                  switch:
+                    - condition: '${stop_issued_flag == true and stop_status == "already_absent"}'
+                      steps:
+                        - log_rollback_stopped_absent:
+                            call: sys.log
+                            args:
+                              severity: "WARNING"
+                              text: '${"Experiment " + experiment_name + " rolled back (active fault stopped via :stop; resource was subsequently absent (404) and not deleted)."}'
+                        - return_rollback_stopped_absent:
+                            return: "Experiment rolled back (active fault stopped) due to steady-state hypothesis deviation or fail-closed telemetry guard (resource was subsequently absent (404) and not deleted)."
+                    - condition: '${stop_issued_flag == true}'
+                      steps:
+                        - log_rollback_stopped:
+                            call: sys.log
+                            args:
+                              severity: "WARNING"
+                              text: '${"Experiment " + experiment_name + " rolled back (active fault stopped via :stop; resource " + stop_del_note + ")."}'
+                        - return_rollback_stopped:
+                            return: '${"Experiment rolled back (active fault stopped) due to steady-state hypothesis deviation or fail-closed telemetry guard (resource " + stop_del_note + ")."}'
+                    - condition: '${stop_status == "already_absent"}'
+                      steps:
+                        - log_rollback_absent:
+                            call: sys.log
+                            args:
+                              severity: "WARNING"
+                              text: '${"Steady-state breach or telemetry loss for " + experiment_name + ", but experiment was already absent (404; initial state: " + stop_init_label + "; no :stop issued; resource not deleted)."}'
+                        - return_rollback_absent:
+                            return: '${"Steady-state breach or telemetry loss occurred, but experiment was already absent (404; initial state: " + stop_init_label + "; no :stop issued; resource not deleted). Verify target health manually."}'
+                    - condition: '${stop_initial_state == "REVERTING"}'
+                      steps:
+                        - log_rollback_reverting:
+                            call: sys.log
+                            args:
+                              severity: "WARNING"
+                              text: '${"Steady-state breach or telemetry loss for " + experiment_name + " occurred while experiment was already REVERTING (no :stop issued; waited for COMPLETED; resource " + stop_del_note + ")."}'
+                        - return_rollback_reverting:
+                            return: '${"Steady-state breach or telemetry loss occurred while experiment was already REVERTING (no :stop issued; waited for COMPLETED; resource " + stop_del_note + "). Verify target health manually."}'
+                    - condition: '${stop_initial_state in ["PREPARING", "PREPARED", "INJECTING", "INJECTED"]}'
+                      steps:
+                        - log_rollback_400_race:
+                            call: sys.log
+                            args:
+                              severity: "WARNING"
+                              text: '${"Steady-state breach or telemetry loss for " + experiment_name + " occurred during state transition (initial state: " + stop_initial_state + "); :stop returned HTTP 400 (experiment was already REVERTING or COMPLETED; resource " + stop_del_note + ")."}'
+                        - return_rollback_400_race:
+                            return: '${"Steady-state breach or telemetry loss occurred during state transition (initial state: " + stop_initial_state + "); :stop returned HTTP 400 (experiment was already REVERTING or COMPLETED; resource " + stop_del_note + "). Verify target health manually."}'
+                    - condition: '${true}'
+                      steps:
+                        - log_rollback_already_completed:
+                            call: sys.log
+                            args:
+                              severity: "WARNING"
+                              text: '${"Steady-state breach or telemetry loss for " + experiment_name + " occurred after experiment had already reached COMPLETED (no :stop issued; resource " + stop_del_note + ")."}'
+                        - return_rollback_already_completed:
+                            return: '${"Steady-state breach or telemetry loss occurred after experiment had already reached COMPLETED (no :stop issued; resource " + stop_del_note + "). Verify target health manually."}'
+    - stop_experiment_on_success:
+        call: stop_and_delete_experiment
+        args:
+          project_id: '${project_id}'
+          location: '${location}'
+          fit_api_version: '${fit_api_version}'
+          experiment_name: '${experiment_name}'
+          delete_after_stop: true
+          strict_errors: false
+          stop_timeout_seconds: '${stop_timeout_seconds}'
+        result: cleanup_res
+    - extract_cleanup_result:
+        assign:
+          - cleanup_status: '${default(map.get(cleanup_res, "status"), "")}'
+          - cleanup_deleted: '${default(map.get(cleanup_res, "deleted"), false)}'
+    - check_cleanup_status_warning:
+        switch:
+          - condition: '${cleanup_status in ["not_completed", "error", "delete_error"]}'
+            steps:
+              - log_cleanup_status_warning:
+                  call: sys.log
+                  args:
+                    severity: "WARNING"
+                    text: '${"Final cleanup for " + experiment_name + " returned status=" + cleanup_status + " (deleted=" + string(cleanup_deleted) + ")."}'
+    - pause_one_shot_after_success:
+        switch:
+          - condition: '${one_shot}'
+            steps:
+              - pause_scheduler_on_success:
+                  call: pause_one_shot_scheduler_job
+                  args:
+                    scheduler_job_name: '${scheduler_job_name}'
+    - steady_state_after:
+        for:
+          value: recovery_attempt
+          range: '${[1, recovery_max_attempts]}'
+          steps:
+            - record_recovery_attempt:
+                assign:
+                  - recovery_attempts_used: '${recovery_attempt}'
+            - probe_post_recovery:
+                try:
+                  steps:
+                    - query_post_recovery_metric:
+                        call: query_promql_scalar
+                        args:
+                          project_id: '${project_id}'
+                          promql_query: '${promql_query}'
+                        result: post_value
+                    - eval_post_recovery_threshold:
+                        call: evaluate_threshold
+                        args:
+                          value: '${post_value}'
+                          threshold: '${metric_threshold}'
+                          operator: '${comparison_operator}'
+                        result: threshold_breached
+                    - record_post_recovery_probe:
+                        switch:
+                          - condition: '${not threshold_breached}'
+                            steps:
+                              - mark_recovery_verified:
+                                  assign:
+                                    - recovery_verified: true
+                                    - recovery_done: true
+                                    - recovery_last_status: "verified"
+                          - condition: '${true}'
+                            steps:
+                              - mark_recovery_degraded:
+                                  assign:
+                                    - recovery_last_status: "degraded"
+                except:
+                  as: post_err
+                  steps:
+                    - mark_recovery_telemetry_err:
+                        assign:
+                          - recovery_last_status: "telemetry_error"
+                          - recovery_last_error: '${default(map.get(post_err, "message"), json.encode_to_string(post_err))}'
+            - log_recovery_on_retry:
+                switch:
+                  - condition: '${recovery_done and recovery_attempt > 1}'
+                    steps:
+                      - emit_recovery_retry_info:
+                          call: sys.log
+                          args:
+                            severity: "INFO"
+                            text: '${"Post-experiment steady-state recovered (" + metric_name_human + "=" + string(post_value) + ") on attempt " + string(recovery_attempt) + "/" + string(recovery_max_attempts) + "."}'
+            - break_if_recovery_done:
+                switch:
+                  - condition: '${recovery_done}'
+                    next: break
+            - wait_before_next_recovery_probe:
+                switch:
+                  - condition: '${recovery_attempt < recovery_max_attempts and recovery_last_status == "degraded"}'
+                    steps:
+                      - log_recovery_wait_degraded:
+                          call: sys.log
+                          args:
+                            severity: "INFO"
+                            text: '${"Post-experiment check " + string(recovery_attempt) + "/" + string(recovery_max_attempts) + ": " + metric_name_human + "=" + string(post_value) + " still breaches threshold; waiting " + string(recovery_poll_interval_seconds) + "s for metric ingestDelay or data-plane drain."}'
+                      - sleep_recovery_degraded:
+                          call: sys.sleep
+                          args:
+                            seconds: '${recovery_poll_interval_seconds}'
+                  - condition: '${recovery_attempt < recovery_max_attempts}'
+                    steps:
+                      - log_recovery_wait_err:
+                          call: sys.log
+                          args:
+                            severity: "WARNING"
+                            text: '${"Post-experiment telemetry error on attempt " + string(recovery_attempt) + "/" + string(recovery_max_attempts) + " (" + recovery_last_error + "); retrying in " + string(recovery_poll_interval_seconds) + "s."}'
+                      - sleep_recovery_err:
+                          call: sys.sleep
+                          args:
+                            seconds: '${recovery_poll_interval_seconds}'
+    - evaluate_post_recovery_outcome:
+        switch:
+          - condition: '${not recovery_verified and recovery_last_status == "degraded"}'
+            steps:
+              - log_post_recovery_degraded:
+                  call: sys.log
+                  args:
+                    severity: "ERROR"
+                    text: '${"Post-experiment steady-state check failed after " + string(recovery_attempts_used) + "/" + string(recovery_max_attempts) + " attempts (" + metric_name_human + "=" + string(post_value) + ", fault_type=" + fault_type + ", reversible=" + string(reversible) + ")."}'
+              - format_post_degraded_msg:
+                  switch:
+                    - condition: '${reversible == true}'
+                      steps:
+                        - set_post_degraded_rev:
+                            assign:
+                              - recovery_fail_msg: '${"Experiment finished (cleanup status=" + cleanup_status + ", deleted=" + string(cleanup_deleted) + "), but post-experiment steady-state verification detected lingering degradation after " + string(recovery_attempts_used) + " attempts (" + string(recovery_timeout_seconds) + "s budget)."}'
+                    - condition: '${fault_type == "cloudSqlFailover"}'
+                      steps:
+                        - set_post_degraded_sql:
+                            assign:
+                              - recovery_fail_msg: '${"Non-reverting cloudSqlFailover experiment finished (cleanup status=" + cleanup_status + ", deleted=" + string(cleanup_deleted) + "), but post-failover steady-state verification detected lingering degradation after " + string(recovery_attempts_used) + " attempts (" + string(recovery_timeout_seconds) + "s budget)."}'
+                        - append_post_degraded_sql:
+                            assign:
+                              - recovery_fail_msg: '${recovery_fail_msg + " Manual failback or remediation is required because this fault does not automatically revert."}'
+                    - condition: '${true}'
+                      steps:
+                        - set_post_degraded_other:
+                            assign:
+                              - recovery_fail_msg: '${"Non-reverting or untyped fault experiment finished (cleanup status=" + cleanup_status + ", deleted=" + string(cleanup_deleted) + "), but post-experiment steady-state verification detected lingering degradation after " + string(recovery_attempts_used) + " attempts (" + string(recovery_timeout_seconds) + "s budget). Manual verification or remediation may be required."}'
+              - raise_post_recovery_degraded:
+                  raise:
+                    code: "POST_EXPERIMENT_STEADY_STATE_FAILED"
+                    fault_type: '${fault_type}'
+                    reversible: '${reversible}'
+                    metric_name: '${metric_name_human}'
+                    post_value: '${post_value}'
+                    threshold: '${metric_threshold}'
+                    comparison_operator: '${comparison_operator}'
+                    attempts: '${recovery_attempts_used}'
+                    recovery_timeout_seconds: '${recovery_timeout_seconds}'
+                    cleanup_status: '${cleanup_status}'
+                    cleanup_deleted: '${cleanup_deleted}'
+                    message: '${recovery_fail_msg}'
+          - condition: '${not recovery_verified}'
+            steps:
+              - log_post_recovery_telemetry_error:
+                  call: sys.log
+                  args:
+                    severity: "ERROR"
+                    text: '${"Post-experiment steady-state telemetry unavailable after " + string(recovery_attempts_used) + "/" + string(recovery_max_attempts) + " attempts: " + recovery_last_error}'
+              - format_post_telemetry_msg:
+                  switch:
+                    - condition: '${reversible == true}'
+                      steps:
+                        - set_post_telemetry_rev:
+                            assign:
+                              - recovery_fail_msg: '${"Experiment finished (cleanup status=" + cleanup_status + ", deleted=" + string(cleanup_deleted) + "), but post-experiment steady-state telemetry remained unavailable after " + string(recovery_attempts_used) + " attempts (" + string(recovery_timeout_seconds) + "s budget)."}'
+                    - condition: '${fault_type == "cloudSqlFailover"}'
+                      steps:
+                        - set_post_telemetry_sql:
+                            assign:
+                              - recovery_fail_msg: '${"Non-reverting cloudSqlFailover experiment finished (cleanup status=" + cleanup_status + ", deleted=" + string(cleanup_deleted) + "), but post-failover steady-state telemetry remained unavailable after " + string(recovery_attempts_used) + " attempts (" + string(recovery_timeout_seconds) + "s budget)."}'
+                        - append_post_telemetry_sql:
+                            assign:
+                              - recovery_fail_msg: '${recovery_fail_msg + " Manual verification and failback or remediation are required if degraded because this fault does not automatically revert."}'
+                    - condition: '${true}'
+                      steps:
+                        - set_post_telemetry_other:
+                            assign:
+                              - recovery_fail_msg: '${"Non-reverting or untyped fault experiment finished (cleanup status=" + cleanup_status + ", deleted=" + string(cleanup_deleted) + "), but post-experiment steady-state telemetry remained unavailable after " + string(recovery_attempts_used) + " attempts (" + string(recovery_timeout_seconds) + "s budget). Manual verification or remediation may be required."}'
+              - raise_post_recovery_telemetry_error:
+                  raise:
+                    code: "POST_EXPERIMENT_TELEMETRY_UNAVAILABLE"
+                    fault_type: '${fault_type}'
+                    reversible: '${reversible}'
+                    metric_name: '${metric_name_human}'
+                    attempts: '${recovery_attempts_used}'
+                    recovery_timeout_seconds: '${recovery_timeout_seconds}'
+                    cleanup_status: '${cleanup_status}'
+                    cleanup_deleted: '${cleanup_deleted}'
+                    error: '${recovery_last_error}'
+                    message: '${recovery_fail_msg}'
+    - prewarm_recurring_after_recovery:
+        switch:
+          - condition: '${not one_shot}'
+            steps:
+              - create_prewarmed_experiment:
+                  try:
+                    steps:
+                      - call_prewarm_experiment:
+                          call: http.post
+                          args:
+                            url: '${"https://faulttesting.googleapis.com/" + fit_api_version + "/projects/" + project_id + "/locations/" + location + "/experiments?experimentId=" + experiment_name}'
+                            auth:
+                              type: OAuth2
+                            body:
+                              experimentTemplate: '${template_path}'
+                  except:
+                    as: prewarm_post_err
+                    steps:
+                      - log_prewarm_post_err:
+                          call: sys.log
+                          args:
+                            severity: "WARNING"
+                            text: '${"Recurring pre-warm create note: " + default(map.get(prewarm_post_err, "message"), json.encode_to_string(prewarm_post_err))}'
+    - finish_step:
+        switch:
+          - condition: '${cleanup_status in ["not_completed", "error", "delete_error"] and reversible == true}'
+            return: '${"Post-experiment steady-state hypothesis verified, but final experiment cleanup returned status=" + cleanup_status + " (deleted=" + string(cleanup_deleted) + "). Inspect and clean up the FIT experiment manually."}'
+          - condition: '${cleanup_status in ["not_completed", "error", "delete_error"] and not nonrev_completed and fault_type == "cloudSqlFailover"}'
+            return: '${"Non-reverting cloudSqlFailover experiment did not reach COMPLETED within " + string(total_polls) + " polls (last state: " + nonrev_state + ") and final cleanup returned status=" + cleanup_status + " (deleted=" + string(cleanup_deleted) + "). Post-failover steady-state metric passed, but manual cleanup and failback (if returning to the original zone) may be required."}'
+          - condition: '${cleanup_status in ["not_completed", "error", "delete_error"] and not nonrev_completed}'
+            return: '${"Non-reverting or untyped fault experiment did not reach COMPLETED within " + string(total_polls) + " polls (last state: " + nonrev_state + ") and final cleanup returned status=" + cleanup_status + " (deleted=" + string(cleanup_deleted) + "). Post-experiment steady-state metric passed, but manual verification or remediation may be required."}'
+          - condition: '${cleanup_status in ["not_completed", "error", "delete_error"] and fault_type == "cloudSqlFailover"}'
+            return: '${"Non-reverting cloudSqlFailover post-failover steady-state metric passed, but final cleanup returned status=" + cleanup_status + " (deleted=" + string(cleanup_deleted) + "). Manual cleanup and failback (if returning to the original zone) may be required."}'
+          - condition: '${cleanup_status in ["not_completed", "error", "delete_error"]}'
+            return: '${"Non-reverting or untyped fault post-experiment steady-state metric passed, but final cleanup returned status=" + cleanup_status + " (deleted=" + string(cleanup_deleted) + "). Manual verification or remediation may be required."}'
+          - condition: '${reversible == true and cleanup_status == "already_absent"}'
+            return: "Experiment completed and post-experiment steady-state hypothesis verified (experiment was already absent (404) at final cleanup)."
+          - condition: '${reversible == true}'
+            return: "Experiment completed successfully and post-experiment steady-state hypothesis verified."
+          - condition: '${not nonrev_completed and fault_type == "cloudSqlFailover"}'
+            return: '${"Non-reverting cloudSqlFailover wait hit total_polls (" + string(total_polls) + ", last polled state: " + nonrev_state + "); final cleanup returned status=" + cleanup_status + " (deleted=" + string(cleanup_deleted) + ") and post-failover steady-state recovery verified. Manual failback is required to return to the original zone if needed."}'
+          - condition: '${not nonrev_completed}'
+            return: '${"Non-reverting or untyped fault wait hit total_polls (" + string(total_polls) + ", last polled state: " + nonrev_state + "); final cleanup returned status=" + cleanup_status + " (deleted=" + string(cleanup_deleted) + ") and post-experiment steady-state metric passed. Manual verification or remediation may be required."}'
+          - condition: '${nonrev_state == "ABSENT" and fault_type == "cloudSqlFailover"}'
+            return: "Non-reverting cloudSqlFailover experiment became ABSENT (404) mid-loop before COMPLETED was observed; post-failover steady-state check passed. Manual verification and failback (if returning to the original zone) may be required."
+          - condition: '${nonrev_state == "ABSENT"}'
+            return: "Non-reverting or untyped fault experiment became ABSENT (404) mid-loop before COMPLETED was observed; post-experiment steady-state check passed. Manual verification or remediation may be required."
+          - condition: '${fault_type == "cloudSqlFailover"}'
+            return: "Non-reverting cloudSqlFailover experiment completed and post-failover steady-state recovery verified. Manual failback is required to return to the original zone if needed."
+          - condition: '${true}'
+            return: "Non-reverting or untyped fault experiment completed and post-experiment steady-state check passed. Manual verification or remediation may be required."
+
+evaluate_threshold:
+  params: [value, threshold, operator]
+  steps:
+    - compare_values:
+        switch:
+          - condition: '${operator == ">"}'
+            return: '${value > threshold}'
+          - condition: '${operator == ">="}'
+            return: '${value >= threshold}'
+          - condition: '${operator == "<"}'
+            return: '${value < threshold}'
+          - condition: '${operator == "<="}'
+            return: '${value <= threshold}'
+          - condition: '${true}'
+            raise:
+              code: "INVALID_COMPARISON_OPERATOR"
+              message: '${"Unsupported comparison_operator: " + string(operator)}'
+
+wait_for_recurring_prepared:
+  params: [project_id, location, fit_api_version, experiment_name, prep_poll_attempts, stop_timeout_seconds]
+  steps:
+    - init_recurring_prep:
+        assign:
+          - recurring_prepared: false
+          - recurring_state: ""
+    - poll_recurring_prep:
+        for:
+          value: prep_attempt
+          range: '${[1, prep_poll_attempts]}'
+          steps:
+            - fetch_recurring_state:
+                try:
+                  steps:
+                    - get_recurring_exp_state:
+                        call: http.get
+                        args:
+                          url: '${"https://faulttesting.googleapis.com/" + fit_api_version + "/projects/" + project_id + "/locations/" + location + "/experiments/" + experiment_name}'
+                          auth:
+                            type: OAuth2
+                        result: prep_res
+                    - assign_recurring_state:
+                        assign:
+                          - recurring_state: '${default(map.get(prep_res, ["body", "state"]), "")}'
+                except:
+                  as: rec_prep_err
+                  steps:
+                    - classify_rec_prep_err:
+                        assign:
+                          - rec_prep_code: '${default(map.get(rec_prep_err, "code"), 0)}'
+                    - handle_rec_prep_err:
+                        switch:
+                          - condition: '${rec_prep_code in [429, 500, 502, 503, 504] and prep_attempt < prep_poll_attempts}'
+                            steps:
+                              - log_transient_rec_prep_err:
+                                  call: sys.log
+                                  args:
+                                    severity: "WARNING"
+                                    text: '${"Transient GET error (" + string(rec_prep_code) + ") waiting for recurring experiment " + experiment_name + ": " + default(map.get(rec_prep_err, "message"), json.encode_to_string(rec_prep_err))}'
+                              - mark_transient_rec_prep:
+                                  assign:
+                                    - recurring_state: "TRANSIENT_ERROR"
+                          - condition: '${true}'
+                            raise: '${rec_prep_err}'
+            - evaluate_recurring_state:
+                switch:
+                  - condition: '${recurring_state == "PREPARED"}'
+                    steps:
+                      - mark_recurring_prepared:
+                          assign:
+                            - recurring_prepared: true
+                          next: break
+                  - condition: '${recurring_state == "COMPLETED"}'
+                    raise:
+                      code: "RECURRING_PREP_FAILED"
+                      message: '${"Recurring experiment " + experiment_name + " entered COMPLETED before reaching PREPARED."}'
+                  - condition: '${recurring_state in ["PREPARING", "TRANSIENT_ERROR"]}'
+                    steps:
+                      - sleep_recurring_prep:
+                          call: sys.sleep
+                          args:
+                            seconds: 2
+                  - condition: '${true}'
+                    steps:
+                      - cleanup_unexpected_recurring:
+                          call: stop_and_delete_experiment
+                          args:
+                            project_id: '${project_id}'
+                            location: '${location}'
+                            fit_api_version: '${fit_api_version}'
+                            experiment_name: '${experiment_name}'
+                            delete_after_stop: true
+                            strict_errors: false
+                            stop_timeout_seconds: '${stop_timeout_seconds}'
+                      - raise_unexpected_recurring_state:
+                          raise:
+                            code: "RECURRING_UNEXPECTED_STATE"
+                            message: '${"Recurring experiment " + experiment_name + " entered unexpected state: " + recurring_state}'
+    - verify_recurring_prepared:
+        switch:
+          - condition: '${not recurring_prepared}'
+            steps:
+              - cleanup_unprepared_recurring:
+                  call: stop_and_delete_experiment
+                  args:
+                    project_id: '${project_id}'
+                    location: '${location}'
+                    fit_api_version: '${fit_api_version}'
+                    experiment_name: '${experiment_name}'
+                    delete_after_stop: true
+                    strict_errors: false
+                    stop_timeout_seconds: '${stop_timeout_seconds}'
+              - raise_recurring_prep_timeout:
+                  raise:
+                    code: "RECURRING_PREP_TIMEOUT"
+                    message: '${"Recurring experiment " + experiment_name + " did not reach PREPARED within " + string(prep_poll_attempts) + " attempts (last state: " + recurring_state + ")."}'
+    - return_recurring_prepared:
+        return: "prepared"
+
+query_promql_scalar:
+  params: [project_id, promql_query]
+  steps:
+    - fetch_promql:
+        call: http.get
+        args:
+          url: '${"https://monitoring.googleapis.com/v1/projects/" + project_id + "/location/global/prometheus/api/v1/query"}'
+          auth:
+            type: OAuth2
+          query:
+            query: '${promql_query}'
+        result: prom_response
+    - extract_promql_payload:
+        assign:
+          - prom_status: '${default(map.get(prom_response, ["body", "status"]), "")}'
+          - result_type: '${default(map.get(prom_response, ["body", "data", "resultType"]), "")}'
+          - result_data: '${map.get(prom_response, ["body", "data", "result"])}'
+          - raw_val: null
+          - parsed_val: 0.0
+    - validate_promql_envelope:
+        switch:
+          - condition: '${prom_status != "success" or get_type(result_data) != "list"}'
+            raise:
+              code: "PROMQL_MALFORMED_RESPONSE"
+              message: '${"Unexpected PromQL payload: " + json.encode_to_string(map.get(prom_response, "body"))}'
+          - condition: '${len(result_data) == 0}'
+            raise:
+              code: "PROMQL_EMPTY_VECTOR"
+              message: "PromQL query returned empty result vector (fail-closed)."
+    - extract_raw_sample:
+        switch:
+          - condition: '${result_type == "vector"}'
+            steps:
+              - read_vector_value:
+                  assign:
+                    - sample_pair: '${map.get(result_data[0], "value")}'
+              - validate_vector_sample:
+                  switch:
+                    - condition: '${get_type(sample_pair) != "list" or len(sample_pair) < 2}'
+                      raise:
+                        code: "PROMQL_MALFORMED_SAMPLE"
+                        message: "PromQL vector series[0].value missing [timestamp, value] tuple."
+              - assign_vector_raw:
+                  assign:
+                    - raw_val: '${sample_pair[1]}'
+          - condition: '${result_type == "scalar"}'
+            steps:
+              - validate_scalar_sample:
+                  switch:
+                    - condition: '${len(result_data) < 2}'
+                      raise:
+                        code: "PROMQL_MALFORMED_SAMPLE"
+                        message: "PromQL scalar result missing [timestamp, value] tuple."
+              - assign_scalar_raw:
+                  assign:
+                    - raw_val: '${result_data[1]}'
+          - condition: '${true}'
+            raise:
+              code: "PROMQL_UNSUPPORTED_RESULT_TYPE"
+              message: '${"Unsupported PromQL resultType: " + result_type}'
+    - validate_and_parse_finite_double:
+        switch:
+          - condition: '${get_type(raw_val) == "string"}'
+            steps:
+              - reject_non_finite_strings:
+                  switch:
+                    - condition: '${text.to_lower(raw_val) in ["nan", "-nan", "+nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"]}'
+                      raise:
+                        code: "PROMQL_NON_FINITE"
+                        message: '${"PromQL returned non-finite sample value: " + raw_val}'
+              - parse_string_double:
+                  assign:
+                    - parsed_val: '${double(raw_val)}'
+          - condition: '${get_type(raw_val) in ["integer", "double"]}'
+            steps:
+              - parse_numeric_double:
+                  assign:
+                    - parsed_val: '${double(raw_val)}'
+          - condition: '${true}'
+            raise:
+              code: "PROMQL_INVALID_SAMPLE_TYPE"
+              message: '${"Unexpected PromQL sample type: " + get_type(raw_val)}'
+    - guard_nan_double:
+        switch:
+          - condition: '${parsed_val != parsed_val or (parsed_val - parsed_val) != 0}'
+            raise:
+              code: "PROMQL_NON_FINITE"
+              message: "PromQL sample evaluated to NaN or Inf."
+    - return_parsed_scalar:
+        return: '${parsed_val}'
+
+stop_and_delete_experiment:
+  params: [project_id, location, fit_api_version, experiment_name, delete_after_stop, strict_errors, stop_timeout_seconds]
+  steps:
+    - init_stop_delete:
+        assign:
+          - empty_body: {}
+          - exp_url: '${"https://faulttesting.googleapis.com/" + fit_api_version + "/projects/" + project_id + "/locations/" + location + "/experiments/" + experiment_name}'
+          - initial_state: ""
+          - exp_state: ""
+          - stop_done: false
+          - stop_issued: false
+          - stop_poll_attempts: '${int((stop_timeout_seconds + 1) / 2)}'
+    - clamp_stop_poll_attempts:
+        switch:
+          - condition: '${stop_poll_attempts < 1}'
+            steps:
+              - set_min_stop_poll_attempts:
+                  assign:
+                    - stop_poll_attempts: 1
+    - get_initial_state:
+        try:
+          steps:
+            - call_get_initial:
+                call: http.get
+                args:
+                  url: '${exp_url}'
+                  auth:
+                    type: OAuth2
+                result: initial_res
+            - assign_initial_state:
+                assign:
+                  - initial_state: '${default(map.get(initial_res, ["body", "state"]), "")}'
+                  - exp_state: '${initial_state}'
+        except:
+          as: get_init_err
+          steps:
+            - check_initial_404:
+                switch:
+                  - condition: '${default(map.get(get_init_err, "code"), 0) == 404}'
+                    steps:
+                      - return_initial_absent:
+                          return:
+                            status: "already_absent"
+                            initial_state: ""
+                            stop_issued: false
+                            deleted: false
+                  - condition: '${strict_errors}'
+                    raise:
+                      code: "FIT_GET_FAILED"
+                      message: '${"Failed to inspect FIT experiment " + experiment_name + ": " + default(map.get(get_init_err, "message"), json.encode_to_string(get_init_err))}'
+            - log_initial_get_err:
+                call: sys.log
+                args:
+                  severity: "ERROR"
+                  text: '${"Non-fatal experiment GET error for " + experiment_name + ": " + default(map.get(get_init_err, "message"), json.encode_to_string(get_init_err))}'
+            - return_initial_err:
+                return:
+                  status: "error"
+                  initial_state: ""
+                  stop_issued: false
+                  deleted: false
+    - stop_if_stoppable:
+        switch:
+          - condition: '${exp_state in ["PREPARING", "PREPARED", "INJECTING", "INJECTED"]}'
+            steps:
+              - reset_stop_done:
+                  assign:
+                    - stop_done: false
+              - retry_stop_loop:
+                  for:
+                    value: stop_attempt
+                    range: [1, 4]
+                    steps:
+                      - attempt_post_stop:
+                          try:
+                            steps:
+                              - call_post_stop:
+                                  call: http.post
+                                  args:
+                                    url: '${exp_url + ":stop"}'
+                                    auth:
+                                      type: OAuth2
+                                    body: '${empty_body}'
+                                  result: post_stop_res
+                              - update_state_after_stop:
+                                  assign:
+                                    - exp_state: '${default(map.get(post_stop_res, ["body", "state"]), "REVERTING")}'
+                                    - stop_done: true
+                                    - stop_issued: true
+                          except:
+                            as: stop_err
+                            steps:
+                              - classify_stop_err:
+                                  assign:
+                                    - stop_code: '${default(map.get(stop_err, "code"), 0)}'
+                                    - stop_grpc_status: '${default(map.get(stop_err, ["body", "error", "status"]), "")}'
+                                    - stop_msg: '${default(map.get(stop_err, "message"), json.encode_to_string(stop_err))}'
+                                    - stop_msg_lower: '${text.to_lower(stop_msg)}'
+                              - handle_stop_err:
+                                  switch:
+                                    - condition: '${stop_code == 404}'
+                                      steps:
+                                        - return_stop_404:
+                                            return:
+                                              status: "already_absent"
+                                              initial_state: '${initial_state}'
+                                              stop_issued: false
+                                              deleted: false
+                                    - condition: '${stop_code == 400}'
+                                      steps:
+                                        - log_stop_400:
+                                            call: sys.log
+                                            args:
+                                              severity: "WARNING"
+                                              text: '${"FIT :stop returned 400 for " + experiment_name + " (may already be REVERTING/COMPLETED): " + stop_msg}'
+                                        - mark_stop_done_on_400:
+                                            assign:
+                                              - stop_done: true
+                                    - condition: '${(stop_code in [409, 429, 500, 502, 503, 504] or stop_grpc_status in ["ABORTED", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "INTERNAL", "DEADLINE_EXCEEDED"] or text.match_regex(stop_msg_lower, "aborted|unavailable")) and stop_attempt < 4}'
+                                      steps:
+                                        - sleep_stop_retry:
+                                            call: sys.sleep
+                                            args:
+                                              seconds: '${stop_attempt * 2}'
+                                    - condition: '${strict_errors}'
+                                      raise:
+                                        code: "FIT_STOP_FAILED"
+                                        message: '${"CRITICAL: Failed to stop active FIT experiment " + experiment_name + ": " + stop_msg}'
+                                    - condition: '${true}'
+                                      steps:
+                                        - log_nonfatal_stop_err:
+                                            call: sys.log
+                                            args:
+                                              severity: "ERROR"
+                                              text: '${"Non-fatal FIT :stop error for " + experiment_name + ": " + stop_msg}'
+                                        - return_stop_err:
+                                            return:
+                                              status: "error"
+                                              initial_state: '${initial_state}'
+                                              stop_issued: false
+                                              deleted: false
+                      - check_stop_done:
+                          switch:
+                            - condition: '${stop_done}'
+                              next: break
+    - poll_until_completed:
+        switch:
+          - condition: '${exp_state != "COMPLETED"}'
+            steps:
+              - wait_completed_loop:
+                  for:
+                    value: poll_idx
+                    range: '${[1, stop_poll_attempts]}'
+                    steps:
+                      - poll_state_try:
+                          try:
+                            steps:
+                              - call_get_poll:
+                                  call: http.get
+                                  args:
+                                    url: '${exp_url}'
+                                    auth:
+                                      type: OAuth2
+                                  result: poll_res
+                              - update_polled_state:
+                                  assign:
+                                    - exp_state: '${default(map.get(poll_res, ["body", "state"]), "")}'
+                          except:
+                            as: poll_err
+                            steps:
+                              - check_poll_404:
+                                  switch:
+                                    - condition: '${default(map.get(poll_err, "code"), 0) == 404}'
+                                      steps:
+                                        - return_poll_404:
+                                            return:
+                                              status: "already_absent"
+                                              initial_state: '${initial_state}'
+                                              stop_issued: '${stop_issued}'
+                                              deleted: false
+                              - log_poll_err:
+                                  call: sys.log
+                                  args:
+                                    severity: "WARNING"
+                                    text: '${"Polling GET error while awaiting COMPLETED for " + experiment_name + ": " + default(map.get(poll_err, "message"), json.encode_to_string(poll_err))}'
+                      - check_completed_now:
+                          switch:
+                            - condition: '${exp_state == "COMPLETED"}'
+                              next: break
+                      - sleep_before_next_poll:
+                          call: sys.sleep
+                          args:
+                            seconds: 2
+    - verify_completed_before_delete:
+        switch:
+          - condition: '${exp_state != "COMPLETED"}'
+            steps:
+              - check_strict_incomplete:
+                  switch:
+                    - condition: '${strict_errors}'
+                      raise:
+                        code: "FIT_STOP_TIMEOUT"
+                        message: '${"CRITICAL: Experiment " + experiment_name + " did not reach COMPLETED within " + string(stop_timeout_seconds) + "s (last state: " + exp_state + ")."}'
+              - log_incomplete_nonfatal:
+                  call: sys.log
+                  args:
+                    severity: "ERROR"
+                    text: '${"Experiment " + experiment_name + " did not reach COMPLETED (last state: " + exp_state + "); skipping DELETE."}'
+              - return_not_completed:
+                  return:
+                    status: "not_completed"
+                    initial_state: '${initial_state}'
+                    stop_issued: '${stop_issued}'
+                    deleted: false
+    - delete_when_completed:
+        switch:
+          - condition: '${not delete_after_stop and stop_issued}'
+            steps:
+              - return_stopped_only:
+                  return:
+                    status: "stopped"
+                    initial_state: '${initial_state}'
+                    stop_issued: true
+                    deleted: false
+          - condition: '${not delete_after_stop}'
+            steps:
+              - return_already_completed_only:
+                  return:
+                    status: "already_completed"
+                    initial_state: '${initial_state}'
+                    stop_issued: false
+                    deleted: false
+    - execute_force_delete:
+        try:
+          steps:
+            - call_force_delete:
+                call: http.delete
+                args:
+                  url: '${exp_url}'
+                  auth:
+                    type: OAuth2
+                  query:
+                    force: true
+            - return_deleted:
+                switch:
+                  - condition: '${stop_issued or initial_state == "REVERTING"}'
+                    steps:
+                      - return_deleted_active:
+                          return:
+                            status: "deleted"
+                            initial_state: '${initial_state}'
+                            stop_issued: '${stop_issued}'
+                            deleted: true
+                  - condition: '${true}'
+                    steps:
+                      - return_deleted_already_completed:
+                          return:
+                            status: "already_completed"
+                            initial_state: '${initial_state}'
+                            stop_issued: false
+                            deleted: true
+        except:
+          as: del_err
+          steps:
+            - check_delete_404:
+                switch:
+                  - condition: '${default(map.get(del_err, "code"), 0) == 404}'
+                    steps:
+                      - return_delete_404:
+                          return:
+                            status: "already_absent"
+                            initial_state: '${initial_state}'
+                            stop_issued: '${stop_issued}'
+                            deleted: false
+                  - condition: '${strict_errors}'
+                    raise:
+                      code: "FIT_DELETE_FAILED"
+                      message: '${"CRITICAL: Failed to delete COMPLETED experiment " + experiment_name + ": " + default(map.get(del_err, "message"), json.encode_to_string(del_err))}'
+            - log_delete_note:
+                call: sys.log
+                args:
+                  severity: "ERROR"
+                  text: '${"Best-effort delete note for " + experiment_name + ": " + default(map.get(del_err, "message"), json.encode_to_string(del_err))}'
+            - return_delete_err:
+                return:
+                  status: "delete_error"
+                  initial_state: '${initial_state}'
+                  stop_issued: '${stop_issued}'
+                  deleted: false
+
+pause_one_shot_scheduler_job:
+  params: [scheduler_job_name]
+  steps:
+    - init_pause:
+        assign:
+          - empty_body: {}
+    - check_scheduler_job_present:
+        switch:
+          - condition: '${scheduler_job_name == ""}'
+            return: "skipped_no_scheduler"
+    - attempt_pause_scheduler_job:
+        try:
+          steps:
+            - call_scheduler_pause:
+                call: http.post
+                args:
+                  url: '${"https://cloudscheduler.googleapis.com/v1/" + scheduler_job_name + ":pause"}'
+                  auth:
+                    type: OAuth2
+                  body: '${empty_body}'
+            - log_scheduler_paused:
+                call: sys.log
+                args:
+                  severity: "INFO"
+                  text: '${"Paused one-shot Cloud Scheduler job " + scheduler_job_name + "."}'
+            - return_paused:
+                return: "paused"
+        except:
+          as: pause_err
+          steps:
+            - log_scheduler_pause_warning:
+                call: sys.log
+                args:
+                  severity: "WARNING"
+                  text: '${"Best-effort pause of one-shot Cloud Scheduler job " + scheduler_job_name + " failed (verify cloudscheduler.jobs.pause permission): " + default(map.get(pause_err, "message"), json.encode_to_string(pause_err))}'
+            - return_pause_warning:
+                return: "pause_failed"
