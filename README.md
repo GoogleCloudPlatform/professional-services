@@ -117,6 +117,9 @@ them to fit your particular use case.
     alternatives to improve performance.
 *   [Carbon Footprint Reporting](examples/carbon-foortprint-dashboard) - Example of
     using the prebuilt Data studio & Looker template for analysing GCP Carbon Footprint Estimates.
+*   [ChaosAgent](examples/chaos-agent) - ADK-based, safety-first chaos
+    engineering agent for Google Cloud Fault Injection Testing (FIT), App Hub,
+    and Cloud Workflows PromQL watchdogs.
 *   [Cloud Audit Log Samples](examples/audit-log-examples/) - A sample
     collection of Audit Logs for Users and Customers to better the structure,
     contents, and values contained in various log events.
@@ -307,6 +310,8 @@ Built for creators, marketers, and developers, this application provides a hands
 *   [Personal Workbench Notebooks Deployer](examples/personal-workbench-notebooks-deployer) - Terraform sample modules to provision Dataproc Hub using personal auth clusters, and workbench managed notebooks for individual analytical users.
 *   [Project factory with Terragrunt](examples/terragrunt-project-factory-gcp/) -
     This implements a `State-Scalable` project factory pattern for creating Google Cloud Platform projects using Terragrunt and public Terraform modules
+*   [Provisioned Throughput Cost Tracking per Team](examples/provisioned-throughput-cost-tracking) -
+    Per-team usage and cost attribution for shared Vertex AI Gemini Provisioned Throughput using inference request metadata logs, Cloud Billing export labels, BigQuery allocation SQL, and Terraform.
 *   [Python CI/CD with Cloud Builder and CSR](examples/python-cicd-with-cloudbuilder) -
     Example that uses Cloud Builder and Cloud Source Repositories to automate
     testing and linting.
@@ -509,6 +514,9 @@ Platform usage.
     script to setup HA VPN between GCP and AWS.
 *   [GCP Azure HA VPN Connection Terraform](tools/gcp-azure-ha-vpn) - Terraform
     code to setup HA VPN between GCP and Microsoft Azure.
+*   [GCP Deprecation Radar](tools/gcp-deprecation-radar) - A lightweight CLI
+    and GitHub Action that audits GCP resource footprints against public
+    deprecation timelines.
 *   [GCP Organization Hierarchy Viewer](tools/gcp-org-hierarchy-viewer) - A CLI
     utility for visualizing your organization hierarchy in the terminal.
 *   [GCPViz](tools/gcpviz) - a visualization tool that takes input from

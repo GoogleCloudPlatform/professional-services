@@ -1,0 +1,59 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+central_project_id = "my-central-reservations-proj"
+cai_parent         = "organizations/123456789012"
+region             = "europe-west1"
+
+# Choose "job" (default: scheduled Cloud Run v2 Job container),
+# "service" (Cloud Run v2 HTTP Service container), or
+# "function" (Cloud Run Function v2 from ../src).
+deployment_mode = "job"
+
+# Required when deployment_mode is "job" or "service":
+container_image = "europe-west1-docker.pkg.dev/my-central-reservations-proj/apps/compute-reservation-manager:latest"
+
+# Set to true only if Terraform should create the central project as well:
+project_create = false
+# billing_account = "012345-6789AB-CDEF01"
+# project_parent  = "folders/123456789012"
+
+schedule  = "*/30 * * * *"
+time_zone = "Etc/UTC"
+
+# Serialized into the single RESERVATION_MANAGER_CONFIG JSON environment variable.
+reservation_manager_config = {
+  reservation_prefix        = "auto-res-"
+  dry_run                   = true
+  reconcile_mode            = "grow_and_shrink" # or "grow_only"
+  max_scale_down_percent    = 10.0
+  scale_down_guard_min_drop = 2
+  force_scale_down          = false
+  max_reservations_per_zone = 100
+  operation_timeout_seconds = 300
+  project_include           = [".*"]
+  project_exclude           = [] # e.g. [".*-dev$", ".*-sandbox$"]
+  included_zones            = [".*"]
+  excluded_zones            = [] # e.g. ["^asia-.*", ".*-c$"]
+  excluded_machine_types    = []
+  log_level                 = "INFO"
+}
+
+# Cloud Monitoring log-based alerts (enabled by default).
+# Configure alert_email_addresses and/or existing alert_notification_channels to receive notifications.
+enable_monitoring_alerts = true
+alert_email_addresses    = [] # e.g. ["platform-ops@example.com"]
+# alert_notification_channels   = ["projects/my-central-reservations-proj/notificationChannels/123456789"]
+# alert_notification_rate_limit = "1800s"
+# alert_auto_close              = "86400s"
