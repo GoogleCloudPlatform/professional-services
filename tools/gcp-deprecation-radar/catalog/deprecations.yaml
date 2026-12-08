@@ -1,0 +1,62 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+version: "2026.11"
+deprecations:
+  - id: "gcp-composer-1-eol"
+    service: "Cloud Composer"
+    title: "Cloud Composer 1 End of Support & Deployment Manager Turndown"
+    asset_type: "composer.googleapis.com/Environment"
+    tf_resource_type: "google_composer_environment"
+    match_field: "image_version"
+    match_regex: "^composer-1\\."
+    eol_date: "2027-03-31"
+    severity: "HIGH"
+    migration_guide: "https://cloud.google.com/composer/docs/composer-3/migrate-composer-2-to-3"
+    recommendation: "Migrate workloads to Cloud Composer 3 before March 31, 2027."
+
+  - id: "gcp-gce-container-declaration"
+    service: "Compute Engine"
+    title: "Containers on Compute Engine (gce-container-declaration) Deprecation"
+    asset_type: "compute.googleapis.com/Instance"
+    tf_resource_type: "google_compute_instance"
+    match_field: "metadata_keys"
+    match_regex: "gce-container-declaration"
+    eol_date: "2027-02-28"
+    severity: "HIGH"
+    migration_guide: "https://cloud.google.com/compute/docs/containers/migrate-containers"
+    recommendation: "Replace konlet container declarations with startup scripts, Cloud Run, or GKE."
+
+  - id: "gcp-gke-policy-controller"
+    service: "Google Kubernetes Engine"
+    title: "GKE Policy Controller Deprecation"
+    asset_type: "gkehub.googleapis.com/Feature"
+    tf_resource_type: "google_gke_hub_feature"
+    match_field: "name"
+    match_regex: "policycontroller"
+    eol_date: "2027-12-31"
+    severity: "MEDIUM"
+    migration_guide: "https://cloud.google.com/kubernetes-engine/docs/how-to/policy-controller"
+    recommendation: "Plan migration to Kubernetes ValidatingAdmissionPolicy (VAP) or upstream OPA Gatekeeper."
+
+  - id: "gcp-gce-legacy-n1"
+    service: "Compute Engine"
+    title: "Legacy N1 Machine Family Modernization Advisory"
+    asset_type: "compute.googleapis.com/Instance"
+    tf_resource_type: "google_compute_instance"
+    match_field: "machine_type"
+    match_regex: "(^|/)n1-"
+    eol_date: "2028-01-01"
+    severity: "LOW"
+    migration_guide: "https://cloud.google.com/compute/docs/general-purpose-machines#n4_series"
+    recommendation: "Evaluate migrating N1 workloads to N4/C4/E2 machine families for improved obtainability and price-performance."
