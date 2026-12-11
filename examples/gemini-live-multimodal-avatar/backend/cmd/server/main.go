@@ -155,7 +155,7 @@ func main() {
 
 	vertexAIModel := os.Getenv("VERTEX_AI_MODEL")
 	if vertexAIModel == "" {
-		vertexAIModel = "publishers/google/models/gemini-live-2.5-flash-native-audio"
+		vertexAIModel = "publishers/google/models/gemini-3.8-live"
 	}
 
 	vertexAIAvatarModel := os.Getenv("VERTEX_AI_AVATAR_MODEL")
