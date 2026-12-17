@@ -84,6 +84,10 @@ flowchart LR
     GCS --> Iceberg
 ```
 
+For a deeper walkthrough of module dependencies, runtime call sequencing, design
+decisions, and how to reuse the engine-agnostic `core/` layer in Apache Beam /
+Cloud Dataflow, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
 ## Repository Structure
 
 ```text
@@ -95,6 +99,8 @@ examples/confluence-to-gcs-ingestion/
 ├── run_confluence_ingestion.py             # Thin PySpark driver entrypoint
 ├── config/
 │   └── confluence_to_gcs.example.yaml      # Sample pipeline YAML config
+├── docs/
+│   └── ARCHITECTURE.md                     # Module dependency graph & design notes
 ├── orchestration/
 │   └── airflow/
 │       └── confluence_to_gcs_dag.py        # Standalone Cloud Composer DAG
