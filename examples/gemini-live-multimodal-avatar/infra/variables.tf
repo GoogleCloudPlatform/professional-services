@@ -79,7 +79,7 @@ variable "google_ai_model" {
 variable "vertex_ai_model" {
   description = "The Gemini model to use when USE_VERTEX_AI is true"
   type        = string
-  default     = "gemini-live-2.5-flash-native-audio"
+  default     = "gemini-3.8-live"
 }
 
 variable "vad_silence_duration_ms" {

@@ -160,7 +160,7 @@ export function useGeminiSocket({
 
           const setupMessage = {
             setup: {
-              model: liveServiceConfiguration.model || 'publishers/google/models/gemini-live-2.5-flash-native-audio',
+              model: liveServiceConfiguration.model || 'publishers/google/models/gemini-3.1-flash-live-preview-04-2026',
               generationConfig: {
                 speechConfig: {
                   languageCode: resolvedLanguageCode,
