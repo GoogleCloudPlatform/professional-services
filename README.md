@@ -184,6 +184,8 @@ them to fit your particular use case.
     Sentiment analysis for movie reviews using TensorFlow `RNNEstimator`.
 *   [CloudML TensorFlow Profiling](examples/tensorflow-profiling-examples) -
     TensorFlow profiling examples for training models with CloudML
+*   [Confluence to GCS Distributed Ingestion with Apache Spark](examples/confluence-to-gcs-ingestion) -
+    Two-stage distributed PySpark 4.0+ connector (Spark DataSource V2 with Spark 3.x fallback) that incrementally ingests pages, blogposts, binary attachments, multi-hop linked pages, and read-restriction ACLs from Atlassian Confluence Cloud (REST API v2) and Confluence Data Center (REST API v1) into Google Cloud Storage and optional Lakehouse Apache Iceberg governance tables.
 *   [🚀 Creative Studio](examples/creative-studio) - Creative Studio is a comprehensive, all-in-one Generative AI platform designed as a deployable solution for your own Google Cloud project. It serves as a powerful reference implementation and creative suite, showcasing the full spectrum of Google's state-of-the-art generative AI models on Vertex AI.
 Built for creators, marketers, and developers, this application provides a hands-on, interactive experience with cutting-edge multimodal capabilities.
 *   [Data Generator](examples/dataflow-data-generator) - Generate random data

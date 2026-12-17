@@ -1,0 +1,84 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+pipeline:
+  name: confluence_to_gcs
+
+env:
+  gcp_project_id: "${GCP_PROJECT_ID}"
+
+source:
+  # Confluence Cloud: https://<your-org>.atlassian.net
+  # Confluence Data Center: https://confluence.example.internal/confluence
+  base_url: "https://<YOUR_ORG>.atlassian.net"
+  # "v2" (Confluence Cloud -> Markdown .md) | "v1" (Data Center -> HTML .html)
+  api_version: "v2"
+  # "basic" (email:api_token for Cloud/DC) | "bearer" (Personal Access Token for DC)
+  auth_type: "basic"
+  # "" / "atlas_doc_format" (v2) | "view" or "storage" (v1)
+  body_format: ""
+  # Optional explicit email when secret payload contains only the API token
+  explicit_email: ""
+
+  # Scope controls (leave blank to discover all accessible spaces)
+  space_key_filter: ""
+  ancestor_page_id: ""       # Optional single or comma-separated root page IDs
+  page_ids: ""               # Optional explicit comma-separated page IDs
+  seed_page_ids: ""          # Optional curated index page IDs for BFS link crawl
+  max_link_hops: 0           # Link hop depth from seed_page_ids (e.g., 1 or 2)
+  max_discovered_pages: 5000
+
+  # Incremental & batch tuning
+  full_refresh: false
+  lookback_minutes: 10
+  modified_since: ""         # Optional ISO-8601 backfill override
+  max_docs_per_run: 0        # 0 = unlimited
+  max_http_partitions: 8
+  cql_page_size: 100
+  include_trashed: true
+  include_acls: false
+  write_metadata_sidecar: true
+  skip_unchanged_attachment_versions: true
+  exclude_patterns: "*.tmp,~*,regex:^Draft_.*"
+
+  http:
+    requests_per_sec_per_partition: 2.0
+    max_retries: 5
+    connect_timeout_seconds: 20
+    read_timeout_seconds: 120
+    stream_chunk_bytes: 8388608
+
+  governance:
+    # Set to true to also sync Apache Iceberg v2 tables via Lakehouse REST Catalog
+    sync_governance_tables: false
+    # "ALL" logs COPIED, EXCLUDED, DELETED, FAILED; "FAILURES_ONLY" logs only FAILED
+    audit_log_mode: "ALL"
+
+credentials:
+  # Secret Manager resource storing either:
+  #   - JSON: {"email": "svc@example.com", "api_token": "..."}
+  #   - JSON (Data Center PAT): {"pat": "..."}
+  #   - Plain string: email:api_token (or raw PAT token when auth_type=bearer)
+  secret_id: "projects/${GCP_PROJECT_ID}/secrets/confluence-api-token/versions/latest"
+
+sink:
+  gcs:
+    bucket: "<YOUR_GCS_BUCKET>"
+    prefix: "raw/confluence"
+
+  # Optional: required only when source.governance.sync_governance_tables is true
+  iceberg:
+    catalog_name: "<YOUR_ICEBERG_CATALOG_NAME>"
+    warehouse_uri: "gs://<YOUR_ICEBERG_CATALOG_BUCKET>"
+    namespace: "governance"

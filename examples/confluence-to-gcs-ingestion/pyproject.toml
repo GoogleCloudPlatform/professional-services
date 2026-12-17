@@ -1,0 +1,50 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "confluence-to-gcs-ingestion"
+version = "1.0.0"
+description = "Distributed Atlassian Confluence (Cloud v2 & Data Center v1) to Google Cloud Storage ingestion connector for Apache Spark 4.0+"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "PyYAML>=6.0",
+    "requests>=2.31.0",
+]
+
+[project.optional-dependencies]
+gcp = [
+    "google-auth>=2.29.0",
+    "google-cloud-secret-manager>=2.20.0",
+]
+dev = [
+    "flake8>=7.0.0",
+    "pytest>=8.0.0",
+    "yapf>=0.40.0",
+]
+
+[project.scripts]
+confluence-to-gcs = "confluence_ingestion.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
