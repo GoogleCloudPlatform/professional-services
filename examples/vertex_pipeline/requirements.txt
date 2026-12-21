@@ -1,5 +1,5 @@
 kfp==1.6.3
-lightgbm==3.2.1
+lightgbm==4.7.0
 gcsfs==2021.6.1
 pandas==1.1.5
 pandas-gbq==0.14.1
