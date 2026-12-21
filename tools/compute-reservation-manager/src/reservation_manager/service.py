@@ -103,6 +103,12 @@ class ReservationSyncService:
             project_exclude=list(config.project_exclude),
             included_zones=list(config.included_zones),
             excluded_zones=list(config.excluded_zones),
+            extra_capacity_rules=len(config.extra_capacity),
+            gke_enabled=config.gke.enabled,
+            gke_project_include=list(config.gke.project_include),
+            gke_project_exclude=list(config.gke.project_exclude),
+            gke_included_zones=list(config.gke.included_zones),
+            gke_excluded_zones=list(config.gke.excluded_zones),
         )
 
         central_project_number = compute_client.get_project_number(
@@ -129,6 +135,15 @@ class ReservationSyncService:
             instances_scanned=inventory.instances_scanned,
             instances_eligible=inventory.instances_eligible,
             skipped_instances=inventory.skipped_instances,
+            gke_enabled=config.gke.enabled,
+            gke_node_pools_scanned=inventory.gke_node_pools_scanned,
+            gke_node_pools_eligible=inventory.gke_node_pools_eligible,
+            gke_node_pools_missing_reservation_affinity=inventory.
+            gke_node_pools_missing_reservation_affinity,
+            gke_skipped_node_pools=inventory.gke_skipped_node_pools,
+            gke_nodes_scanned=inventory.gke_nodes_scanned,
+            gke_nodes_eligible=inventory.gke_nodes_eligible,
+            gke_skipped_nodes=inventory.gke_skipped_nodes,
         )
 
         for action in all_actions:

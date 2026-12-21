@@ -135,13 +135,39 @@ variable "reservation_manager_config" {
     included_zones            = optional(list(string), [".*"])
     excluded_zones            = optional(list(string), [])
     excluded_machine_types    = optional(list(string), [])
-    log_level                 = optional(string, "INFO")
+    extra_capacity = optional(map(object({
+      percent       = optional(number, 0.0)
+      minimum_extra = optional(number, 0)
+      maximum_extra = optional(number)
+      rounding      = optional(string, "floor")
+    })), {})
+    gke = optional(object({
+      enabled                = optional(bool, true)
+      project_include        = optional(list(string), [".*"])
+      project_exclude        = optional(list(string), [])
+      included_zones         = optional(list(string), [".*"])
+      excluded_zones         = optional(list(string), [])
+      excluded_machine_types = optional(list(string), [])
+    }))
+    log_level = optional(string, "INFO")
   })
   default = {}
 
   validation {
     condition     = contains(["grow_and_shrink", "grow_only"], var.reservation_manager_config.reconcile_mode)
     error_message = "reservation_manager_config.reconcile_mode must be one of: grow_and_shrink, grow_only."
+  }
+
+  validation {
+    condition = alltrue([
+      for rule in values(var.reservation_manager_config.extra_capacity) : (
+        rule.percent >= 0 &&
+        rule.minimum_extra >= 0 &&
+        (rule.maximum_extra == null || rule.maximum_extra >= rule.minimum_extra) &&
+        contains(["floor", "ceil", "round"], lower(rule.rounding))
+      )
+    ])
+    error_message = "Each extra_capacity rule must have percent >= 0, minimum_extra >= 0, maximum_extra == null or >= minimum_extra, and rounding in: floor, ceil, round."
   }
 }
 

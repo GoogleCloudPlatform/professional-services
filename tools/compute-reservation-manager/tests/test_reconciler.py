@@ -689,3 +689,273 @@ def test_grow_only_counts_retained_zero_usage_reservations_toward_zone_limit(
     assert len(actions) == 1
     assert actions[0].action_type == ActionType.SKIP_LIMIT_EXCEEDED
     assert actions[0].spec == new_spec
+
+
+def test_extra_capacity_percent_min_max_and_default_floor(
+        base_config: Config) -> None:
+    log_buf = io.StringIO()
+    configure_logging("DEBUG", stream=log_buf)
+
+    cfg = base_config.with_overrides({
+        "extra_capacity": {
+            "^e2-": {
+                "percent": 10.0,
+                "maximum_extra": 2,
+                "minimum_extra": 0,
+            },
+            "^n2-": {
+                "percent": 5.0,
+                "maximum_extra": 5,
+                "minimum_extra": 1,
+            },
+        }
+    })
+
+    e2_small = ReservationSpec(zone="us-central1-a",
+                               machine_type="e2-standard-2")
+    e2_mid = ReservationSpec(zone="us-central1-a", machine_type="e2-standard-4")
+    e2_big = ReservationSpec(zone="us-central1-a", machine_type="e2-standard-8")
+    n2_small = ReservationSpec(zone="us-central1-a",
+                               machine_type="n2-standard-4")
+    n2_big = ReservationSpec(zone="us-central1-a", machine_type="n2-standard-8")
+    c3_unmatched = ReservationSpec(zone="us-central1-a",
+                                   machine_type="c3-standard-4")
+
+    usage = {
+        # floor(5 * 10%) = 0, min=0 -> 5 + 0 = 5
+        e2_small:
+            UsageDemand(spec=e2_small, count_by_project={"200": 5}),
+        # floor(15 * 10%) = 1 -> 15 + 1 = 16
+        e2_mid:
+            UsageDemand(spec=e2_mid, count_by_project={"200": 15}),
+        # floor(50 * 10%) = 5, capped at max=2 -> 50 + 2 = 52
+        e2_big:
+            UsageDemand(spec=e2_big, count_by_project={"200": 50}),
+        # floor(5 * 5%) = 0, raised to min=1 -> 5 + 1 = 6
+        n2_small:
+            UsageDemand(spec=n2_small, count_by_project={"200": 5}),
+        # floor(200 * 5%) = 10, capped at max=5 -> 200 + 5 = 205
+        n2_big:
+            UsageDemand(spec=n2_big, count_by_project={"200": 200}),
+        # No matching regex -> 10 + 0 = 10
+        c3_unmatched:
+            UsageDemand(spec=c3_unmatched, count_by_project={"200": 10}),
+    }
+
+    actions = build_reconciliation_plan(usage, [], CENTRAL_NUM, cfg)
+    by_mt = {a.spec.machine_type: a for a in actions}
+
+    assert by_mt["e2-standard-2"].target_count == 5
+    assert "extra capacity" not in by_mt["e2-standard-2"].reason
+    assert by_mt["e2-standard-4"].target_count == 16
+    assert "+1 extra capacity" in by_mt["e2-standard-4"].reason
+    assert by_mt["e2-standard-8"].target_count == 52
+    assert "+2 extra capacity" in by_mt["e2-standard-8"].reason
+    assert by_mt["n2-standard-4"].target_count == 6
+    assert "+1 extra capacity" in by_mt["n2-standard-4"].reason
+    assert by_mt["n2-standard-8"].target_count == 205
+    assert "+5 extra capacity" in by_mt["n2-standard-8"].reason
+    assert by_mt["c3-standard-4"].target_count == 10
+
+    log_events = [
+        json.loads(line)
+        for line in log_buf.getvalue().splitlines()
+        if line.strip()
+    ]
+    applied_events = {
+        e["machine_type"]: e
+        for e in log_events
+        if e.get("event") == "extra_capacity_applied"
+    }
+    assert set(applied_events.keys()) == {
+        "e2-standard-4",
+        "e2-standard-8",
+        "n2-standard-4",
+        "n2-standard-8",
+    }
+    assert applied_events["n2-standard-4"]["base_count"] == 5
+    assert applied_events["n2-standard-4"]["extra_count"] == 1
+    assert applied_events["n2-standard-4"]["target_count"] == 6
+
+
+def test_extra_capacity_rounding_modes_and_exact_decimal_precision(
+        base_config: Config) -> None:
+    from reservation_manager.config import ExtraCapacityRule, RoundingMode
+    from reservation_manager.reconciler import compute_extra_capacity
+
+    floor_rule = ((
+        "^e2-",
+        ExtraCapacityRule(percent=10.0, rounding=RoundingMode.FLOOR),
+    ),)
+    round_rule = ((
+        "^e2-",
+        ExtraCapacityRule(percent=10.0, rounding=RoundingMode.ROUND),
+    ),)
+    ceil_rule = ((
+        "^e2-",
+        ExtraCapacityRule(percent=10.0, rounding=RoundingMode.CEIL),
+    ),)
+
+    # 4 * 10% = 0.4 -> floor=0, round=0, ceil=1
+    assert compute_extra_capacity("e2-standard-4", 4, floor_rule)[0] == 0
+    assert compute_extra_capacity("e2-standard-4", 4, round_rule)[0] == 0
+    assert compute_extra_capacity("e2-standard-4", 4, ceil_rule)[0] == 1
+
+    # 5 * 10% = 0.5 -> floor=0, round=1 (half-up), ceil=1
+    assert compute_extra_capacity("e2-standard-4", 5, floor_rule)[0] == 0
+    assert compute_extra_capacity("e2-standard-4", 5, round_rule)[0] == 1
+    assert compute_extra_capacity("e2-standard-4", 5, ceil_rule)[0] == 1
+
+    # 10 * 10% = 1.0 -> exact integer across all modes
+    assert compute_extra_capacity("e2-standard-4", 10, floor_rule)[0] == 1
+    assert compute_extra_capacity("e2-standard-4", 10, round_rule)[0] == 1
+    assert compute_extra_capacity("e2-standard-4", 10, ceil_rule)[0] == 1
+
+    # Exact Decimal avoids binary float drift (e.g. 100 * 29.0% == 29, not 28.999999999999996)
+    precise_rule = ((
+        "^e2-",
+        ExtraCapacityRule(percent=29.0, rounding=RoundingMode.FLOOR),
+    ),)
+    assert compute_extra_capacity("e2-standard-4", 100, precise_rule)[0] == 29
+
+
+def test_extra_capacity_multiple_matching_patterns_picks_largest_order_independently(
+        base_config: Config) -> None:
+    spec = ReservationSpec(zone="us-central1-a", machine_type="n2-highmem-8")
+    usage = {spec: UsageDemand(spec=spec, count_by_project={"200": 40})}
+
+    # Rule A gives floor(40 * 5%) = 2; Rule B gives floor(40 * 20%) = 8 -> 8 wins in any order.
+    cfg_order_1 = base_config.with_overrides({
+        "extra_capacity": {
+            "^n2-": {
+                "percent": 5.0,
+                "maximum_extra": 5,
+                "minimum_extra": 1,
+            },
+            "^n2-highmem-": {
+                "percent": 20.0,
+                "maximum_extra": 10,
+                "minimum_extra": 1,
+            },
+        }
+    })
+    cfg_order_2 = base_config.with_overrides({
+        "extra_capacity": {
+            "^n2-highmem-": {
+                "percent": 20.0,
+                "maximum_extra": 10,
+                "minimum_extra": 1,
+            },
+            "^n2-": {
+                "percent": 5.0,
+                "maximum_extra": 5,
+                "minimum_extra": 1,
+            },
+        }
+    })
+
+    actions_1 = build_reconciliation_plan(usage, [], CENTRAL_NUM, cfg_order_1)
+    actions_2 = build_reconciliation_plan(usage, [], CENTRAL_NUM, cfg_order_2)
+    assert actions_1[0].target_count == 48
+    assert actions_2[0].target_count == 48
+
+
+def test_extra_capacity_applies_to_net_managed_demand_after_unmanaged_deduction(
+        base_config: Config) -> None:
+    cfg = base_config.with_overrides({
+        "extra_capacity": {
+            "^n2-": {
+                "percent": 10.0,
+                "maximum_extra": 5,
+                "minimum_extra": 1,
+            }
+        }
+    })
+
+    spec_covered = ReservationSpec(zone="us-central1-a",
+                                   machine_type="n2-standard-4")
+    spec_partial = ReservationSpec(zone="us-central1-a",
+                                   machine_type="n2-standard-8")
+
+    # spec_covered: 10 running, 10 unmanaged -> net managed = 0 -> NO managed reservation
+    # (even though minimum_extra=1).
+    # spec_partial: 20 running, 10 unmanaged -> net managed = 10 -> extra = floor(10 * 10%) = 1
+    # -> managed reservation = 11 (NOT 10 + floor(20 * 10%) = 12).
+    usage = {
+        spec_covered:
+            UsageDemand(spec=spec_covered, count_by_project={"200": 10}),
+        spec_partial:
+            UsageDemand(spec=spec_partial, count_by_project={"200": 20}),
+    }
+    existing = [
+        make_existing_reservation(
+            name="cud-covered",
+            spec=spec_covered,
+            count=10,
+            share_type="SPECIFIC_PROJECTS",
+            shared_project_numbers=frozenset({"200"}),
+            is_managed=False,
+        ),
+        make_existing_reservation(
+            name="cud-partial",
+            spec=spec_partial,
+            count=10,
+            share_type="SPECIFIC_PROJECTS",
+            shared_project_numbers=frozenset({"200"}),
+            is_managed=False,
+        ),
+    ]
+
+    actions = build_reconciliation_plan(usage, existing, CENTRAL_NUM, cfg)
+    assert len(actions) == 1
+    assert actions[0].spec == spec_partial
+    assert actions[0].action_type == ActionType.CREATE
+    assert actions[0].target_count == 11
+
+
+def test_extra_capacity_respects_1000_vm_shard_limit_and_zero_usage_cleanup(
+        base_config: Config) -> None:
+    cfg = base_config.with_overrides({
+        "extra_capacity": {
+            "^n2-": {
+                "percent": 5.0,
+                "maximum_extra": 50,
+                "minimum_extra": 1,
+            }
+        }
+    })
+
+    # 995 VMs + floor(995 * 5%) = 49 extra -> 1044 total -> 2 valid shards (<= 1000 each).
+    spec_large = ReservationSpec(zone="us-central1-a",
+                                 machine_type="n2-standard-4")
+    spec_gone = ReservationSpec(zone="us-central1-a",
+                                machine_type="n2-standard-2")
+    existing = [
+        # Existing managed reservation whose usage dropped to 0 -> must still
+        # delete (count=1 < min_drop=2), NOT keep minimum_extra=1 alive!
+        make_existing_reservation(
+            name=spec_gone.reservation_name("auto-res-"),
+            spec=spec_gone,
+            count=1,
+            share_type="LOCAL",
+        ),
+    ]
+    usage = {
+        spec_large:
+            UsageDemand(spec=spec_large,
+                        count_by_project={
+                            "200": 600,
+                            "300": 395
+                        })
+    }
+
+    actions = build_reconciliation_plan(usage, existing, CENTRAL_NUM, cfg)
+    creates = [a for a in actions if a.action_type == ActionType.CREATE]
+    deletes = [a for a in actions if a.action_type == ActionType.DELETE]
+
+    assert len(creates) == 2
+    assert sum(a.target_count for a in creates) == 1044
+    assert all(a.target_count <= 1000 for a in creates)
+    assert all("across 2 shards" in a.reason for a in creates)
+    assert len(deletes) == 1
+    assert deletes[0].spec == spec_gone

@@ -16,10 +16,17 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections import defaultdict
 from dataclasses import dataclass, field
+from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal
 
-from reservation_manager.config import Config, ReconcileMode
+from reservation_manager.config import (
+    Config,
+    ExtraCapacityRule,
+    ReconcileMode,
+    RoundingMode,
+)
 from reservation_manager.logging_utils import log_event
 from reservation_manager.models import (
     ActionType,
@@ -37,6 +44,11 @@ MAX_SHARED_RESERVATIONS_PER_SPEC = 100
 ZONE_LIMIT_WARNING_RATIO = 0.8
 
 _ACTIVE_RESERVATION_STATUSES = frozenset({"READY", "CREATING", "UPDATING"})
+_DECIMAL_ROUNDING = {
+    RoundingMode.FLOOR: ROUND_FLOOR,
+    RoundingMode.CEIL: ROUND_CEILING,
+    RoundingMode.ROUND: ROUND_HALF_UP,
+}
 
 
 @dataclass
@@ -46,6 +58,7 @@ class _DesiredShard:
     name: str
     count: int
     consumer_projects: frozenset[str]
+    extra_capacity_note: str = ""
 
     @property
     def share_type(self) -> str:
@@ -56,6 +69,73 @@ class _DesiredShard:
 class _MutableBin:
     count: int = 0
     consumers: set[str] = field(default_factory=set)
+
+
+def compute_extra_capacity(
+    machine_type: str,
+    base_count: int,
+    rules: tuple[tuple[str, ExtraCapacityRule], ...],
+) -> tuple[int, list[str]]:
+    """Compute extra instances to over-reserve for a machine type and base VM count.
+
+    When multiple regex patterns match ``machine_type``, the largest computed
+    extra count across all matching rules wins (order-independent).
+
+    Returns:
+        (extra_count, matched_patterns)
+    """
+    if base_count <= 0 or not rules:
+        return 0, []
+
+    best_extra = 0
+    matched_patterns: list[str] = []
+    base_dec = Decimal(base_count)
+
+    for pattern, rule in rules:
+        if not re.search(pattern, machine_type):
+            continue
+        matched_patterns.append(pattern)
+        raw_dec = (base_dec * Decimal(str(rule.percent))) / Decimal(100)
+        rounded = int(
+            raw_dec.to_integral_value(
+                rounding=_DECIMAL_ROUNDING[rule.rounding]))
+        candidate = max(rule.minimum_extra, rounded)
+        if rule.maximum_extra is not None:
+            candidate = min(rule.maximum_extra, candidate)
+        if candidate > best_extra:
+            best_extra = candidate
+
+    return best_extra, matched_patterns
+
+
+def _apply_extra_capacity_to_remaining(
+    remaining: dict[str, int],
+    extra: int,
+) -> dict[str, int]:
+    """Distribute extra capacity proportionally across active net-demand projects."""
+    if extra <= 0 or not remaining:
+        return dict(remaining)
+
+    total = sum(remaining.values())
+    if total <= 0:
+        return dict(remaining)
+
+    adjusted = dict(remaining)
+    allocations: list[tuple[int, str]] = []
+    allocated = 0
+    for proj in sorted(remaining.keys()):
+        exact_num = remaining[proj] * extra
+        whole, rem = divmod(exact_num, total)
+        adjusted[proj] += whole
+        allocated += whole
+        allocations.append((rem, proj))
+
+    leftover = extra - allocated
+    allocations.sort(key=lambda item: (-item[0], item[1]))
+    for _, proj in allocations[:leftover]:
+        adjusted[proj] += 1
+
+    return adjusted
 
 
 def _deduct_unmanaged_capacity(
@@ -296,13 +376,45 @@ def build_reconciliation_plan(
         if not remaining:
             continue
 
+        base_managed_count = sum(remaining.values())
+        extra_count, matched_patterns = compute_extra_capacity(
+            spec.machine_type,
+            base_managed_count,
+            config.extra_capacity,
+        )
+        effective_remaining = _apply_extra_capacity_to_remaining(
+            remaining, extra_count)
+        if extra_count > 0:
+            log_event(
+                logger,
+                logging.DEBUG,
+                "extra_capacity_applied",
+                (f"Applying +{extra_count} extra capacity for "
+                 f"{spec.machine_type} in {spec.zone} "
+                 f"(base={base_managed_count}, "
+                 f"target={base_managed_count + extra_count})"),
+                zone=spec.zone,
+                machine_type=spec.machine_type,
+                base_count=base_managed_count,
+                extra_count=extra_count,
+                target_count=base_managed_count + extra_count,
+                matched_patterns=matched_patterns,
+            )
+
         shards = _pack_into_minimal_shards(
             spec=spec,
-            remaining_by_project=remaining,
+            remaining_by_project=effective_remaining,
             consumer_projects=consumers,
             central_project_number=central_project_number,
             prefix=config.reservation_prefix,
         )
+        if extra_count > 0:
+            extra_note = (f" (includes +{extra_count} extra capacity)"
+                          if len(shards) == 1 else
+                          f" (spec includes +{extra_count} extra capacity "
+                          f"across {len(shards)} shards)")
+            for shard in shards:
+                shard.extra_capacity_note = extra_note
 
         # Enforce GCP's hard limit of 100 shared reservations per unique VM properties.
         existing_unmanaged_shared = unmanaged_shared_by_spec.get(spec, 0)
@@ -372,9 +484,9 @@ def build_reconciliation_plan(
                     target_count=shard.count,
                     target_share_type=shard.share_type,
                     consumer_projects=shard.consumer_projects,
-                    reason=
-                    (f"Create managed {shard.share_type} reservation for {shard.count} VM(s)."
-                    ),
+                    reason=(f"Create managed {shard.share_type} reservation "
+                            f"for {shard.count} VM(s)"
+                            f"{shard.extra_capacity_note}."),
                 ))
             continue
 
@@ -391,8 +503,8 @@ def build_reconciliation_plan(
                     spec=shard.spec,
                     current_count=existing.count,
                     target_count=shard.count,
-                    reason=
-                    f"Scale up from {existing.count} to {shard.count} VM(s).",
+                    reason=(f"Scale up from {existing.count} to {shard.count} "
+                            f"VM(s){shard.extra_capacity_note}."),
                 ))
         elif shard.count < existing.count:
             if grow_only:
@@ -442,9 +554,10 @@ def build_reconciliation_plan(
                             current_count=existing.count,
                             target_count=shard.count,
                             drop_percent=drop_pct,
-                            reason=
-                            (f"Scale down from {existing.count} to {shard.count} VM(s) "
-                             f"({drop_pct:.1f}% reduction)."),
+                            reason=(f"Scale down from {existing.count} to "
+                                    f"{shard.count} VM(s) "
+                                    f"({drop_pct:.1f}% reduction)"
+                                    f"{shard.extra_capacity_note}."),
                         ))
 
         # Share-settings reconciliation

@@ -1,6 +1,6 @@
 # Compute Engine Reservation Manager
 
-A Python service that reconciles Google Cloud Compute Engine capacity reservations in a **central project** against live running VM usage discovered across an organization, folder, or project via **Cloud Asset Inventory (CAI)**.
+A Python service that reconciles Google Cloud Compute Engine capacity reservations in a **central project** against live running Compute Engine VM and optional **GKE Autopilot custom Compute Class** node usage discovered across an organization, folder, or project via **Cloud Asset Inventory (CAI)**.
 
 It runs in three modes from the exact same codebase:
 1. **Cloud Run Function (2nd gen)** — HTTP trigger (`src/main.py:sync_reservations`) deployed directly from `src/`.
@@ -13,8 +13,10 @@ It runs in three modes from the exact same codebase:
 
 - **Exact Compute Engine SKU Matching**: Groups running eligible instances by `(zone, machine_type, min_cpu_platform, guest_accelerators, local_ssds)` using explicit `minCpuPlatform` (never runtime `cpuPlatform`), short accelerator names, and `SCRATCH` Local SSD configurations (`interface` + `diskSizeGb`).
 - **Eligibility Filtering**: Counts only `RUNNING` VMs and automatically skips Spot/preemptible/Flex-start VMs, sole-tenant VMs, `NO_RESERVATION` / `SPECIFIC_RESERVATION` affinity VMs, and non-reservable machine types (`f1-micro`, `g1-small`, `a4x-*`, `a4-*`, `a3-ultra*`, `a3-highgpu-*` with `< 8` GPUs, `tpu*`). Every excluded VM is tracked in `summary.skipped_instances`.
+- **GKE Autopilot Custom Compute Class Support (CAI-Only)**: Optionally discovers GKE Autopilot custom Compute Class nodes using only Cloud Asset Inventory (`container.googleapis.com/NodePool` for node configuration and `k8s.io/Node` for live `RUNNING` node counts per zone — no GKE or Kubernetes API calls required). Counts only `RUNNING` Autopilot custom Compute Class node pools with `reservationAffinity.consumeReservationType` set to `ANY_RESERVATION` or `ANY_RESERVATION_THEN_FAIL`, consolidates demand with matching Compute Engine VMs, avoids double-counting GKE Standard (`gke-*`) nodes, and emits a structured `WARNING` (`event="gke_node_pool_missing_reservation_affinity"`) for otherwise-eligible Autopilot custom Compute Class node pools filtered because `consumeReservationType` is unset, `UNSPECIFIED`, or `NO_RESERVATION`.
 - **Automatic Shared Reservations**: Automatically shares each reservation with the exact consumer projects discovered in CAI (`share_type="SPECIFIC_PROJECTS"`), or uses `share_type="LOCAL"` when only the central owner project runs that SKU. Handles transitions between `LOCAL` and `SPECIFIC_PROJECTS` as well as consumer project additions and removals.
 - **Unmanaged & Commitment-Attached Reservation Deduction**: Subtracts existing unmanaged or commitment-attached `ANY_RESERVATION` capacity in the central project (respecting each unmanaged reservation's `LOCAL` vs `SPECIFIC_PROJECTS` scope) so managed reservations cover only the net gap without double-reserving. Reservations attached to commitments (`commitment` / `linked_commitments`) are never modified or deleted.
+- **Configurable Extra Capacity (Over-Reservation)**: Optionally over-reserves headroom per machine type regex (`extra_capacity`) on top of net managed demand (after unmanaged/CUD deduction), with percentage headroom (`percent`), configurable rounding (`"floor"` default, `"ceil"`, or `"round"`), lower/upper bounds (`minimum_extra`, optional `maximum_extra`), and order-independent largest-match resolution when multiple patterns match.
 - **Maximal Grouping & 100-Reservation Limit Protection**:
   - Consolidates all matching VMs across all projects in a zone into a **single shared reservation** per exact `(zone, spec)`.
   - Shards only when forced by GCP's per-reservation limits (`1,000` VMs or `100` consumer projects) using greedy First-Fit Decreasing bin-packing.
@@ -47,6 +49,27 @@ All runtime configuration is wrapped in a single JSON environment variable: **`R
   "included_zones": [".*"],
   "excluded_zones": [],
   "excluded_machine_types": [],
+  "extra_capacity": {
+    "^e2-": {
+      "percent": 10.0,
+      "maximum_extra": 2,
+      "minimum_extra": 0,
+      "rounding": "floor"
+    },
+    "^n2-": {
+      "percent": 5.0,
+      "maximum_extra": 5,
+      "minimum_extra": 1
+    }
+  },
+  "gke": {
+    "enabled": true,
+    "project_include": [".*"],
+    "project_exclude": [],
+    "included_zones": [".*"],
+    "excluded_zones": [],
+    "excluded_machine_types": []
+  },
   "log_level": "INFO"
 }
 ```
@@ -67,7 +90,15 @@ All runtime configuration is wrapped in a single JSON environment variable: **`R
 | `project_exclude` | No | `[]` | List of regexps (`re.search`) matched against included project IDs; project is excluded if any pattern matches (applied after `project_include`). |
 | `included_zones` | No | `[".*"]` | Non-empty list of regexps (`re.search`) matched against each VM's zone first; zone is included if any pattern matches. |
 | `excluded_zones` | No | `[]` | List of regexps (`re.search`) matched against included zones; zone is excluded if any pattern matches (applied after `included_zones`). |
-| `excluded_machine_types` | No | `[]` | Optional extra machine types or wildcard prefixes (e.g. `["c3-*"]`) to ignore. |
+| `excluded_machine_types` | No | `[]` | Optional extra machine types or wildcard prefixes (e.g. `["c3-*"]`) to ignore for Compute Engine VMs. |
+| `extra_capacity` | No | `{}` | Optional map of machine-type regexps (`re.search`) to over-reservation rules (`percent` default `0.0`, `minimum_extra` default `0`, optional `maximum_extra`, and `rounding`: `"floor"` default, `"ceil"`, or `"round"`). Computed on net managed demand (after deducting unmanaged/CUD reservations) for active specs; if multiple regexps match a machine type, the largest computed extra wins. |
+| `gke` | No | disabled (`enabled: false`) | Optional object enabling GKE Autopilot custom Compute Class discovery via CAI (`container.googleapis.com/NodePool` + `k8s.io/Node`). When the `gke` object is provided, `gke.enabled` defaults to `true` (set `"enabled": false` to disable explicitly); omitted filter fields default independently (`[".*"]` / `[]`). |
+| `gke.enabled` | No | `false` when `gke` omitted; `true` when `gke` present | Enables or disables GKE Autopilot custom Compute Class discovery. |
+| `gke.project_include` | No | `[".*"]` | Non-empty list of regexps (`re.search`) matched against GKE cluster project IDs first. |
+| `gke.project_exclude` | No | `[]` | List of regexps (`re.search`) matched against included GKE cluster project IDs. |
+| `gke.included_zones` | No | `[".*"]` | Non-empty list of regexps (`re.search`) matched against each GKE node's zone first. |
+| `gke.excluded_zones` | No | `[]` | List of regexps (`re.search`) matched against included GKE node zones. |
+| `gke.excluded_machine_types` | No | `[]` | Optional extra machine types or wildcard prefixes (e.g. `["c3-*"]`) to ignore for GKE Autopilot node pools. |
 | `log_level` | No | `"INFO"` | Logging level (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`). |
 
 ### Per-Invocation HTTP Overrides

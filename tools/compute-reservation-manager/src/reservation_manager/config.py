@@ -16,10 +16,11 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -34,11 +35,20 @@ class ReconcileMode(StrEnum):
     GROW_ONLY = "grow_only"
 
 
+class RoundingMode(StrEnum):
+    """Supported rounding modes for percentage-based extra capacity."""
+
+    FLOOR = "floor"
+    CEIL = "ceil"
+    ROUND = "round"
+
+
 _CAI_PARENT_RE = re.compile(r"^(organizations|folders|projects)/[^/\s]+$")
 _PREFIX_RE = re.compile(r"^[a-z][-a-z0-9]{0,19}$")
 _PROJECT_ID_RE = re.compile(r"^[a-z][-a-z0-9]{4,28}[a-z0-9]$")
 _VALID_LOG_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"})
 _VALID_RECONCILE_MODES = frozenset(mode.value for mode in ReconcileMode)
+_VALID_ROUNDING_MODES = frozenset(mode.value for mode in RoundingMode)
 
 _ALLOWED_CONFIG_KEYS = frozenset({
     "cai_parent",
@@ -56,7 +66,25 @@ _ALLOWED_CONFIG_KEYS = frozenset({
     "included_zones",
     "excluded_zones",
     "excluded_machine_types",
+    "extra_capacity",
+    "gke",
     "log_level",
+})
+
+_ALLOWED_EXTRA_CAPACITY_RULE_KEYS = frozenset({
+    "percent",
+    "minimum_extra",
+    "maximum_extra",
+    "rounding",
+})
+
+_ALLOWED_GKE_CONFIG_KEYS = frozenset({
+    "enabled",
+    "project_include",
+    "project_exclude",
+    "included_zones",
+    "excluded_zones",
+    "excluded_machine_types",
 })
 
 
@@ -64,13 +92,21 @@ class ConfigError(ValueError):
     """Raised when configuration JSON is missing, malformed, or invalid."""
 
 
-def _require_bool(data: Mapping[str, Any], key: str, default: bool) -> bool:
+def _require_bool(
+    data: Mapping[str, Any],
+    key: str,
+    default: bool,
+    *,
+    label: str | None = None,
+) -> bool:
+    field_name = label or key
     if key not in data or data[key] is None:
         return default
     value = data[key]
     if not isinstance(value, bool):
         raise ConfigError(
-            f"Field '{key}' must be a boolean, got {type(value).__name__}.")
+            f"Field '{field_name}' must be a boolean, got {type(value).__name__}."
+        )
     return value
 
 
@@ -81,18 +117,43 @@ def _require_int(
     *,
     min_value: int | None = None,
     max_value: int | None = None,
+    label: str | None = None,
 ) -> int:
+    field_name = label or key
     if key not in data or data[key] is None:
         return default
     value = data[key]
     if isinstance(value, bool) or not isinstance(value, int):
         raise ConfigError(
-            f"Field '{key}' must be an integer, got {type(value).__name__}.")
+            f"Field '{field_name}' must be an integer, got {type(value).__name__}."
+        )
     if min_value is not None and value < min_value:
-        raise ConfigError(f"Field '{key}' must be >= {min_value}, got {value}.")
+        raise ConfigError(
+            f"Field '{field_name}' must be >= {min_value}, got {value}.")
     if max_value is not None and value > max_value:
-        raise ConfigError(f"Field '{key}' must be <= {max_value}, got {value}.")
+        raise ConfigError(
+            f"Field '{field_name}' must be <= {max_value}, got {value}.")
     return value
+
+
+def _require_optional_int(
+    data: Mapping[str, Any],
+    key: str,
+    *,
+    min_value: int | None = None,
+    max_value: int | None = None,
+    label: str | None = None,
+) -> int | None:
+    if key not in data or data[key] is None:
+        return None
+    return _require_int(
+        data,
+        key,
+        0,
+        min_value=min_value,
+        max_value=max_value,
+        label=label,
+    )
 
 
 def _require_float(
@@ -102,36 +163,48 @@ def _require_float(
     *,
     min_value: float | None = None,
     max_value: float | None = None,
+    label: str | None = None,
 ) -> float:
+    field_name = label or key
     if key not in data or data[key] is None:
         return default
     value = data[key]
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ConfigError(
-            f"Field '{key}' must be a number, got {type(value).__name__}.")
+            f"Field '{field_name}' must be a number, got {type(value).__name__}."
+        )
     result = float(value)
+    if not math.isfinite(result):
+        raise ConfigError(
+            f"Field '{field_name}' must be a finite number, got {value}.")
     if min_value is not None and result < min_value:
         raise ConfigError(
-            f"Field '{key}' must be >= {min_value}, got {result}.")
+            f"Field '{field_name}' must be >= {min_value}, got {result}.")
     if max_value is not None and result > max_value:
         raise ConfigError(
-            f"Field '{key}' must be <= {max_value}, got {result}.")
+            f"Field '{field_name}' must be <= {max_value}, got {result}.")
     return result
 
 
-def _require_str_set(data: Mapping[str, Any], key: str) -> frozenset[str]:
+def _require_str_set(
+    data: Mapping[str, Any],
+    key: str,
+    *,
+    label: str | None = None,
+) -> frozenset[str]:
+    field_name = label or key
     if key not in data or data[key] is None:
         return frozenset()
     value = data[key]
     if not isinstance(value, (list, tuple, set, frozenset)):
         raise ConfigError(
-            f"Field '{key}' must be a list of strings, got {type(value).__name__}."
+            f"Field '{field_name}' must be a list of strings, got {type(value).__name__}."
         )
     items: list[str] = []
     for elem in value:
         if not isinstance(elem, str) or not elem.strip():
             raise ConfigError(
-                f"Field '{key}' must contain only non-empty strings.")
+                f"Field '{field_name}' must contain only non-empty strings.")
         items.append(elem.strip())
     return frozenset(items)
 
@@ -142,30 +215,224 @@ def _require_regex_list(
     default: tuple[str, ...],
     *,
     allow_empty: bool = True,
+    label: str | None = None,
 ) -> tuple[str, ...]:
+    field_name = label or key
     if key not in data or data[key] is None:
         return default
     value = data[key]
     if not isinstance(value, (list, tuple)):
         raise ConfigError(
-            f"Field '{key}' must be a list of regex strings, got {type(value).__name__}."
+            f"Field '{field_name}' must be a list of regex strings, got {type(value).__name__}."
         )
     if not value and not allow_empty:
         raise ConfigError(
-            f"Field '{key}' must be a non-empty list of regular expressions.")
+            f"Field '{field_name}' must be a non-empty list of regular expressions."
+        )
     patterns: list[str] = []
     for elem in value:
         if not isinstance(elem, str) or not elem:
             raise ConfigError(
-                f"Field '{key}' must contain only non-empty regex strings.")
+                f"Field '{field_name}' must contain only non-empty regex strings."
+            )
         try:
             re.compile(elem)
         except re.error as exc:
             raise ConfigError(
-                f"Field '{key}' contains an invalid regular expression '{elem}': {exc}"
+                f"Field '{field_name}' contains an invalid regular expression '{elem}': {exc}"
             ) from exc
         patterns.append(elem)
     return tuple(patterns)
+
+
+@dataclass(frozen=True)
+class ExtraCapacityRule:
+    """Validated over-reservation rule for matching machine type patterns."""
+
+    percent: float = 0.0
+    minimum_extra: int = 0
+    maximum_extra: int | None = None
+    rounding: RoundingMode = RoundingMode.FLOOR
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize extra capacity rule to a plain JSON-compatible dict."""
+        payload: dict[str, Any] = {
+            "percent": self.percent,
+            "minimum_extra": self.minimum_extra,
+            "rounding": self.rounding.value,
+        }
+        if self.maximum_extra is not None:
+            payload["maximum_extra"] = self.maximum_extra
+        return payload
+
+    @classmethod
+    def from_dict(
+        cls,
+        data: Mapping[str, Any],
+        *,
+        label: str = "extra_capacity",
+    ) -> ExtraCapacityRule:
+        """Validate and construct an ExtraCapacityRule from a mapping."""
+        if not isinstance(data, Mapping):
+            raise ConfigError(f"Field '{label}' must be a JSON object.")
+
+        unknown_keys = sorted(
+            set(data.keys()) - _ALLOWED_EXTRA_CAPACITY_RULE_KEYS)
+        if unknown_keys:
+            raise ConfigError(f"Unknown configuration keys in '{label}': "
+                              f"{', '.join(unknown_keys)}.")
+
+        percent = _require_float(
+            data,
+            "percent",
+            0.0,
+            min_value=0.0,
+            label=f"{label}.percent",
+        )
+        minimum_extra = _require_int(
+            data,
+            "minimum_extra",
+            0,
+            min_value=0,
+            label=f"{label}.minimum_extra",
+        )
+        maximum_extra = _require_optional_int(
+            data,
+            "maximum_extra",
+            min_value=0,
+            label=f"{label}.maximum_extra",
+        )
+        if maximum_extra is not None and minimum_extra > maximum_extra:
+            raise ConfigError(
+                f"Field '{label}.minimum_extra' ({minimum_extra}) must be <= "
+                f"maximum_extra ({maximum_extra}).")
+
+        rounding_raw = data.get("rounding")
+        if rounding_raw is None:
+            rounding = RoundingMode.FLOOR
+        elif (not isinstance(rounding_raw, str) or
+              rounding_raw.strip().lower() not in _VALID_ROUNDING_MODES):
+            raise ConfigError(f"Field '{label}.rounding' must be one of "
+                              f"{sorted(_VALID_ROUNDING_MODES)}.")
+        else:
+            rounding = RoundingMode(rounding_raw.strip().lower())
+
+        return cls(
+            percent=percent,
+            minimum_extra=minimum_extra,
+            maximum_extra=maximum_extra,
+            rounding=rounding,
+        )
+
+
+def _parse_extra_capacity(
+    raw: Any,) -> tuple[tuple[str, ExtraCapacityRule], ...]:
+    """Validate and parse the extra_capacity regex-to-rule mapping."""
+    if raw is None:
+        return ()
+    if not isinstance(raw, Mapping):
+        raise ConfigError(
+            "Field 'extra_capacity' must be a JSON object mapping machine type "
+            "regular expressions to rule objects.")
+    rules: list[tuple[str, ExtraCapacityRule]] = []
+    for pattern, rule_data in raw.items():
+        if not isinstance(pattern, str) or not pattern:
+            raise ConfigError(
+                "Field 'extra_capacity' keys must be non-empty regex strings.")
+        try:
+            re.compile(pattern)
+        except re.error as exc:
+            raise ConfigError(
+                f"Field 'extra_capacity' contains an invalid regular expression "
+                f"'{pattern}': {exc}") from exc
+        rule = ExtraCapacityRule.from_dict(
+            rule_data,
+            label=f"extra_capacity['{pattern}']",
+        )
+        rules.append((pattern, rule))
+    return tuple(rules)
+
+
+@dataclass(frozen=True)
+class GkeConfig:
+    """Validated GKE Autopilot custom Compute Class discovery configuration."""
+
+    enabled: bool = False
+    project_include: tuple[str, ...] = (".*",)
+    project_exclude: tuple[str, ...] = ()
+    included_zones: tuple[str, ...] = (".*",)
+    excluded_zones: tuple[str, ...] = ()
+    excluded_machine_types: frozenset[str] = frozenset()
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize GKE configuration to a plain JSON-compatible dict."""
+        return {
+            "enabled": self.enabled,
+            "project_include": list(self.project_include),
+            "project_exclude": list(self.project_exclude),
+            "included_zones": list(self.included_zones),
+            "excluded_zones": list(self.excluded_zones),
+            "excluded_machine_types": sorted(self.excluded_machine_types),
+        }
+
+    @classmethod
+    def from_dict(
+        cls,
+        data: Mapping[str, Any],
+        *,
+        default_enabled: bool = True,
+    ) -> GkeConfig:
+        """Validate and construct a GkeConfig from a mapping."""
+        if not isinstance(data, Mapping):
+            raise ConfigError("Field 'gke' must be a JSON object.")
+
+        unknown_keys = sorted(set(data.keys()) - _ALLOWED_GKE_CONFIG_KEYS)
+        if unknown_keys:
+            raise ConfigError(
+                f"Unknown configuration keys in 'gke': {', '.join(unknown_keys)}."
+            )
+
+        return cls(
+            enabled=_require_bool(
+                data,
+                "enabled",
+                default_enabled,
+                label="gke.enabled",
+            ),
+            project_include=_require_regex_list(
+                data,
+                "project_include",
+                (".*",),
+                allow_empty=False,
+                label="gke.project_include",
+            ),
+            project_exclude=_require_regex_list(
+                data,
+                "project_exclude",
+                (),
+                allow_empty=True,
+                label="gke.project_exclude",
+            ),
+            included_zones=_require_regex_list(
+                data,
+                "included_zones",
+                (".*",),
+                allow_empty=False,
+                label="gke.included_zones",
+            ),
+            excluded_zones=_require_regex_list(
+                data,
+                "excluded_zones",
+                (),
+                allow_empty=True,
+                label="gke.excluded_zones",
+            ),
+            excluded_machine_types=_require_str_set(
+                data,
+                "excluded_machine_types",
+                label="gke.excluded_machine_types",
+            ),
+        )
 
 
 @dataclass(frozen=True)
@@ -187,6 +454,8 @@ class Config:
     included_zones: tuple[str, ...] = (".*",)
     excluded_zones: tuple[str, ...] = ()
     excluded_machine_types: frozenset[str] = frozenset()
+    extra_capacity: tuple[tuple[str, ExtraCapacityRule], ...] = ()
+    gke: GkeConfig = field(default_factory=GkeConfig)
     log_level: str = "INFO"
 
     def to_dict(self) -> dict[str, Any]:
@@ -207,6 +476,10 @@ class Config:
             "included_zones": list(self.included_zones),
             "excluded_zones": list(self.excluded_zones),
             "excluded_machine_types": sorted(self.excluded_machine_types),
+            "extra_capacity": {
+                pattern: rule.to_dict() for pattern, rule in self.extra_capacity
+            },
+            "gke": self.gke.to_dict(),
             "log_level": self.log_level,
         }
 
@@ -277,6 +550,14 @@ class Config:
                                              "excluded_zones", (),
                                              allow_empty=True)
 
+        extra_capacity = _parse_extra_capacity(data.get("extra_capacity"))
+
+        gke_raw = data.get("gke")
+        if gke_raw is None:
+            gke_config = GkeConfig()
+        else:
+            gke_config = GkeConfig.from_dict(gke_raw, default_enabled=True)
+
         return cls(
             cai_parent=cai_parent,
             central_project_id=central_project_id,
@@ -308,6 +589,8 @@ class Config:
             excluded_zones=excluded_zones,
             excluded_machine_types=_require_str_set(data,
                                                     "excluded_machine_types"),
+            extra_capacity=extra_capacity,
+            gke=gke_config,
             log_level=log_level_raw.upper(),
         )
 
@@ -357,6 +640,24 @@ class Config:
             )
         merged = self.to_dict()
         for key, value in overrides.items():
-            if value is not None:
+            if value is None:
+                continue
+            if key == "gke":
+                if not isinstance(value, Mapping):
+                    raise ConfigError("Field 'gke' must be a JSON object.")
+                unknown_gke_keys = sorted(
+                    set(value.keys()) - _ALLOWED_GKE_CONFIG_KEYS)
+                if unknown_gke_keys:
+                    raise ConfigError(
+                        f"Unknown configuration override keys in 'gke': "
+                        f"{', '.join(unknown_gke_keys)}.")
+                merged_gke = dict(merged["gke"])
+                for gke_key, gke_val in value.items():
+                    if gke_val is not None:
+                        merged_gke[gke_key] = gke_val
+                if value.get("enabled") is None:
+                    merged_gke["enabled"] = True
+                merged["gke"] = merged_gke
+            else:
                 merged[key] = value
         return Config.from_dict(merged)

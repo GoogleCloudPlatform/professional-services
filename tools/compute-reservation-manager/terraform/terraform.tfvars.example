@@ -47,6 +47,29 @@ reservation_manager_config = {
   included_zones            = [".*"]
   excluded_zones            = [] # e.g. ["^asia-.*", ".*-c$"]
   excluded_machine_types    = []
+  # Optional: over-reserve extra capacity per machine type regex (applied to net managed demand).
+  # extra_capacity = {
+  #   "^e2-" = {
+  #     percent       = 10.0
+  #     maximum_extra = 2
+  #     minimum_extra = 0
+  #     rounding      = "floor" # "floor" (default), "ceil", or "round"
+  #   }
+  #   "^n2-" = {
+  #     percent       = 5.0
+  #     maximum_extra = 5
+  #     minimum_extra = 1
+  #   }
+  # }
+  # Optional: enable GKE Autopilot custom Compute Class reservation management via CAI.
+  # gke = {
+  #   enabled                = true
+  #   project_include        = [".*"]
+  #   project_exclude        = [] # e.g. [".*-dev$"]
+  #   included_zones         = [".*"]
+  #   excluded_zones         = [] # e.g. [".*-c$"]
+  #   excluded_machine_types = [] # e.g. ["c3-*"]
+  # }
   log_level                 = "INFO"
 }
 

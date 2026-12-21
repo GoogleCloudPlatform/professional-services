@@ -342,3 +342,312 @@ def test_reconcile_mode_defaults_normalization_and_validation() -> None:
             "central_project_id": "central-proj",
             "reconcile_mode": 123,
         })
+
+
+def test_gke_defaults_when_omitted_and_roundtrip() -> None:
+    cfg = Config.from_dict({
+        "cai_parent": "organizations/123",
+        "central_project_id": "central-proj",
+    })
+    assert cfg.gke.enabled is False
+    assert cfg.gke.project_include == (".*",)
+    assert cfg.gke.project_exclude == ()
+    assert cfg.gke.included_zones == (".*",)
+    assert cfg.gke.excluded_zones == ()
+    assert cfg.gke.excluded_machine_types == frozenset()
+
+    # Round-tripping to_dict() preserves gke.enabled=False.
+    roundtripped = Config.from_dict(cfg.to_dict())
+    assert roundtripped.gke.enabled is False
+    assert roundtripped == cfg
+
+
+def test_gke_enabled_defaults_when_section_present() -> None:
+    cfg_empty_gke = Config.from_dict({
+        "cai_parent": "organizations/123",
+        "central_project_id": "central-proj",
+        "gke": {},
+    })
+    assert cfg_empty_gke.gke.enabled is True
+    assert cfg_empty_gke.gke.project_include == (".*",)
+    assert cfg_empty_gke.gke.project_exclude == ()
+    assert cfg_empty_gke.gke.included_zones == (".*",)
+    assert cfg_empty_gke.gke.excluded_zones == ()
+    assert cfg_empty_gke.gke.excluded_machine_types == frozenset()
+
+    cfg_disabled = Config.from_dict({
+        "cai_parent": "organizations/123",
+        "central_project_id": "central-proj",
+        "gke": {
+            "enabled": False,
+            "project_include": [r"^gke-prod-.*"],
+        },
+    })
+    assert cfg_disabled.gke.enabled is False
+    assert cfg_disabled.gke.project_include == (r"^gke-prod-.*",)
+
+
+def test_gke_full_config_is_independent_of_gce_filters() -> None:
+    cfg = Config.from_dict({
+        "cai_parent": "organizations/123",
+        "central_project_id": "central-proj",
+        "project_include": [r"^vm-prod-.*"],
+        "project_exclude": [r"-sandbox$"],
+        "included_zones": [r"^us-central1-.*"],
+        "excluded_zones": [r"-b$"],
+        "excluded_machine_types": ["e2-*"],
+        "gke": {
+            "project_include": [r"^gke-prod-.*", r"^gke-shared-.*"],
+            "project_exclude": [r"-dev$"],
+            "included_zones": [r"^europe-west1-.*"],
+            "excluded_zones": [r"-d$"],
+            "excluded_machine_types": ["c3-*", "n2-standard-2"],
+        },
+    })
+    assert cfg.project_include == (r"^vm-prod-.*",)
+    assert cfg.excluded_machine_types == frozenset({"e2-*"})
+    assert cfg.gke.enabled is True
+    assert cfg.gke.project_include == (r"^gke-prod-.*", r"^gke-shared-.*")
+    assert cfg.gke.project_exclude == (r"-dev$",)
+    assert cfg.gke.included_zones == (r"^europe-west1-.*",)
+    assert cfg.gke.excluded_zones == (r"-d$",)
+    assert cfg.gke.excluded_machine_types == frozenset(
+        {"c3-*", "n2-standard-2"})
+
+
+@pytest.mark.parametrize(
+    "gke_payload,expected_msg",
+    [
+        ("not-an-object", "Field 'gke' must be a JSON object"),
+        ({
+            "unknown_gke_key": True
+        }, "Unknown configuration keys in 'gke'"),
+        ({
+            "enabled": "yes"
+        }, "gke.enabled"),
+        ({
+            "project_include": []
+        }, "gke.project_include"),
+        ({
+            "project_include": ["[invalid"]
+        }, "gke.project_include"),
+        ({
+            "project_exclude": ["(invalid"]
+        }, "gke.project_exclude"),
+        ({
+            "included_zones": []
+        }, "gke.included_zones"),
+        ({
+            "included_zones": "us-central1-a"
+        }, "gke.included_zones"),
+        ({
+            "excluded_zones": ["[invalid"]
+        }, "gke.excluded_zones"),
+        ({
+            "excluded_machine_types": "c3-*"
+        }, "gke.excluded_machine_types"),
+        ({
+            "excluded_machine_types": [""]
+        }, "gke.excluded_machine_types"),
+    ],
+)
+def test_gke_validation_errors(gke_payload, expected_msg: str) -> None:
+    with pytest.raises(ConfigError, match=expected_msg):
+        Config.from_dict({
+            "cai_parent": "organizations/123",
+            "central_project_id": "central-proj",
+            "gke": gke_payload,
+        })
+
+
+def test_gke_with_overrides(base_config: Config) -> None:
+    # Non-GKE override keeps GKE disabled.
+    still_disabled = base_config.with_overrides({"dry_run": False})
+    assert still_disabled.gke.enabled is False
+
+    # Passing a gke override enables GKE by default and merges fields.
+    enabled = base_config.with_overrides({
+        "gke": {
+            "project_include": [r"^gke-prod-.*"],
+            "excluded_machine_types": ["c3-*"],
+        }
+    })
+    assert enabled.gke.enabled is True
+    assert enabled.gke.project_include == (r"^gke-prod-.*",)
+    assert enabled.gke.excluded_machine_types == frozenset({"c3-*"})
+
+    # Partial follow-up override preserves previous GKE fields.
+    merged = enabled.with_overrides({"gke": {"excluded_zones": [r"-c$"]}})
+    assert merged.gke.enabled is True
+    assert merged.gke.project_include == (r"^gke-prod-.*",)
+    assert merged.gke.excluded_zones == (r"-c$",)
+
+    # Explicit enabled=False disables GKE.
+    disabled = merged.with_overrides({"gke": {"enabled": False}})
+    assert disabled.gke.enabled is False
+    assert disabled.gke.project_include == (r"^gke-prod-.*",)
+
+    with pytest.raises(ConfigError,
+                       match="Unknown configuration override keys"):
+        base_config.with_overrides({"gke": {"bogus": 1}})
+
+    with pytest.raises(ConfigError, match="Field 'gke' must be a JSON object"):
+        base_config.with_overrides({"gke": ["bad"]})
+
+
+def test_extra_capacity_defaults_parsing_roundtrip_and_overrides(
+        base_config: Config) -> None:
+    from reservation_manager.config import ExtraCapacityRule, RoundingMode
+
+    cfg_default = Config.from_dict({
+        "cai_parent": "organizations/123",
+        "central_project_id": "central-proj",
+    })
+    assert cfg_default.extra_capacity == ()
+    assert cfg_default.to_dict()["extra_capacity"] == {}
+
+    cfg = Config.from_dict({
+        "cai_parent": "organizations/123",
+        "central_project_id": "central-proj",
+        "extra_capacity": {
+            "^e2-": {
+                "percent": 10.0,
+                "maximum_extra": 2,
+                "minimum_extra": 0,
+            },
+            "^n2-": {
+                "percent": 5.0,
+                "maximum_extra": 5,
+                "minimum_extra": 1,
+                "rounding": " CEIL ",
+            },
+            "^c3-": {
+                "percent": 20,
+                "rounding": "Round",
+            },
+        },
+    })
+    rules_by_pattern = dict(cfg.extra_capacity)
+    assert rules_by_pattern["^e2-"] == ExtraCapacityRule(
+        percent=10.0,
+        minimum_extra=0,
+        maximum_extra=2,
+        rounding=RoundingMode.FLOOR,
+    )
+    assert rules_by_pattern["^n2-"] == ExtraCapacityRule(
+        percent=5.0,
+        minimum_extra=1,
+        maximum_extra=5,
+        rounding=RoundingMode.CEIL,
+    )
+    assert rules_by_pattern["^c3-"] == ExtraCapacityRule(
+        percent=20.0,
+        minimum_extra=0,
+        maximum_extra=None,
+        rounding=RoundingMode.ROUND,
+    )
+    assert Config.from_dict(cfg.to_dict()) == cfg
+
+    # Non-extra_capacity override preserves rules; passing {} clears them.
+    kept = cfg.with_overrides({"dry_run": False})
+    assert kept.extra_capacity == cfg.extra_capacity
+
+    replaced = base_config.with_overrides(
+        {"extra_capacity": {
+            "^n2d-": {
+                "minimum_extra": 2
+            }
+        }})
+    assert dict(replaced.extra_capacity)["^n2d-"] == ExtraCapacityRule(
+        percent=0.0,
+        minimum_extra=2,
+        maximum_extra=None,
+        rounding=RoundingMode.FLOOR,
+    )
+    cleared = replaced.with_overrides({"extra_capacity": {}})
+    assert cleared.extra_capacity == ()
+
+
+@pytest.mark.parametrize(
+    "extra_payload,expected_msg",
+    [
+        (["not-an-object"], "Field 'extra_capacity' must be a JSON object"),
+        ({
+            "": {
+                "percent": 10.0
+            }
+        }, "non-empty regex strings"),
+        ({
+            "[unclosed": {
+                "percent": 10.0
+            }
+        }, "invalid regular expression"),
+        ({
+            "^e2-": "bad-rule"
+        }, "must be a JSON object"),
+        ({
+            "^e2-": {
+                "unknown_field": 1
+            }
+        }, "Unknown configuration keys"),
+        ({
+            "^e2-": {
+                "percent": -1.0
+            }
+        }, "percent"),
+        ({
+            "^e2-": {
+                "percent": True
+            }
+        }, "percent"),
+        ({
+            "^e2-": {
+                "percent": float("inf")
+            }
+        }, "finite number"),
+        ({
+            "^e2-": {
+                "minimum_extra": -1
+            }
+        }, "minimum_extra"),
+        ({
+            "^e2-": {
+                "minimum_extra": 1.5
+            }
+        }, "minimum_extra"),
+        ({
+            "^e2-": {
+                "maximum_extra": -1
+            }
+        }, "maximum_extra"),
+        ({
+            "^e2-": {
+                "maximum_extra": True
+            }
+        }, "maximum_extra"),
+        ({
+            "^e2-": {
+                "minimum_extra": 5,
+                "maximum_extra": 2
+            }
+        }, "minimum_extra.*<=.*maximum_extra"),
+        ({
+            "^e2-": {
+                "rounding": "truncate"
+            }
+        }, "rounding"),
+        ({
+            "^e2-": {
+                "rounding": 123
+            }
+        }, "rounding"),
+    ],
+)
+def test_extra_capacity_validation_errors(extra_payload,
+                                          expected_msg: str) -> None:
+    with pytest.raises(ConfigError, match=expected_msg):
+        Config.from_dict({
+            "cai_parent": "organizations/123",
+            "central_project_id": "central-proj",
+            "extra_capacity": extra_payload,
+        })

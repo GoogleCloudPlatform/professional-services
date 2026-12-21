@@ -199,3 +199,77 @@ def test_grow_only_mode_executes_only_additive_actions_and_reports_mode(
         e.get("event") == "scale_down_blocked_by_guard" for e in log_entries)
     start_log = next(e for e in log_entries if e.get("event") == "sync_start")
     assert start_log["reconcile_mode"] == "grow_only"
+
+
+def test_service_reports_gke_summary_and_reconciles_gke_demand(
+        base_config: Config) -> None:
+    log_buf = io.StringIO()
+    configure_logging("INFO", stream=log_buf)
+
+    cfg = base_config.with_overrides({
+        "dry_run": True,
+        "gke": {
+            "project_include": [r"^gke-prod-"],
+            "included_zones": [r"^us-central1-"],
+        },
+    })
+    spec = ReservationSpec(zone="us-central1-a", machine_type="n2-standard-4")
+    inventory_mock = MagicMock()
+    inventory_mock.fetch_running_usage.return_value = InventoryResult(
+        usage={spec: UsageDemand(spec=spec, count_by_project={"300": 4})},
+        instances_scanned=1,
+        instances_eligible=1,
+        skipped_instances={},
+        gke_node_pools_scanned=3,
+        gke_node_pools_eligible=1,
+        gke_node_pools_missing_reservation_affinity=1,
+        gke_skipped_node_pools={
+            "reservation_affinity_not_set": 1,
+            "not_custom_compute_class": 1,
+        },
+        gke_nodes_scanned=4,
+        gke_nodes_eligible=3,
+        gke_skipped_nodes={"reservation_affinity_not_set": 1},
+    )
+
+    compute_mock = MagicMock()
+    compute_mock.get_project_number.return_value = "100"
+    compute_mock.list_reservations.return_value = []
+
+    service = ReservationSyncService(inventory_client=inventory_mock,
+                                     compute_client=compute_mock)
+    report = service.run(cfg)
+
+    assert len(report.actions_planned) == 1
+    assert report.actions_planned[0].action_type == ActionType.CREATE
+    assert report.actions_planned[0].target_count == 4
+    assert report.actions_planned[0].target_share_type == "SPECIFIC_PROJECTS"
+    assert report.actions_planned[0].consumer_projects == frozenset({"300"})
+
+    summary_gke = report.to_dict()["summary"]["gke"]
+    assert summary_gke == {
+        "enabled": True,
+        "node_pools_scanned": 3,
+        "node_pools_eligible": 1,
+        "node_pools_missing_reservation_affinity": 1,
+        "skipped_node_pools": {
+            "reservation_affinity_not_set": 1,
+            "not_custom_compute_class": 1,
+        },
+        "nodes_scanned": 4,
+        "nodes_eligible": 3,
+        "skipped_nodes": {
+            "reservation_affinity_not_set": 1,
+        },
+    }
+
+    log_entries = [
+        json.loads(line)
+        for line in log_buf.getvalue().splitlines()
+        if line.strip()
+    ]
+    start_log = next(e for e in log_entries if e.get("event") == "sync_start")
+    assert start_log["gke_enabled"] is True
+    assert start_log["gke_project_include"] == [r"^gke-prod-"]
+    assert start_log["gke_included_zones"] == [r"^us-central1-"]
+    assert start_log["extra_capacity_rules"] == 0

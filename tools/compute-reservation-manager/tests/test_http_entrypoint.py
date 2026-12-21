@@ -180,3 +180,108 @@ def test_http_returns_500_on_fatal_api_error_with_json_stderr(
         json.loads(line) for line in captured.err.splitlines() if line.strip()
     ]
     assert any(e.get("event") == "fatal_api_error" for e in err_logs)
+
+
+def test_http_post_with_gke_override_and_validation(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(
+        CONFIG_ENV_VAR,
+        json.dumps({
+            "cai_parent": "organizations/999",
+            "central_project_id": "central-res-project",
+        }),
+    )
+
+    mock_service = MagicMock()
+    mock_service.run.return_value = _make_report(has_error=False)
+
+    app = flask.Flask(__name__)
+    with app.test_request_context(
+            "/",
+            method="POST",
+            data=json.dumps({
+                "gke": {
+                    "project_include": [r"^gke-prod-"],
+                    "excluded_machine_types": ["c3-*"],
+                }
+            }),
+            content_type="application/json",
+    ):
+        resp = app_main.handle_sync_request(flask.request, service=mock_service)
+
+    assert resp.status_code == 200
+    passed_cfg = mock_service.run.call_args.args[0]
+    assert passed_cfg.gke.enabled is True
+    assert passed_cfg.gke.project_include == (r"^gke-prod-",)
+    assert passed_cfg.gke.excluded_machine_types == frozenset({"c3-*"})
+
+    with app.test_request_context(
+            "/",
+            method="POST",
+            data=json.dumps({"gke": {
+                "unknown_key": True
+            }}),
+            content_type="application/json",
+    ):
+        bad_resp = app_main.handle_sync_request(flask.request,
+                                                service=mock_service)
+    assert bad_resp.status_code == 400
+
+
+def test_http_post_with_extra_capacity_override_and_validation(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(
+        CONFIG_ENV_VAR,
+        json.dumps({
+            "cai_parent": "organizations/999",
+            "central_project_id": "central-res-project",
+        }),
+    )
+
+    mock_service = MagicMock()
+    mock_service.run.return_value = _make_report(has_error=False)
+
+    app = flask.Flask(__name__)
+    with app.test_request_context(
+            "/",
+            method="POST",
+            data=json.dumps({
+                "extra_capacity": {
+                    "^n2-": {
+                        "percent": 5.0,
+                        "maximum_extra": 5,
+                        "minimum_extra": 1,
+                        "rounding": "ceil",
+                    }
+                }
+            }),
+            content_type="application/json",
+    ):
+        resp = app_main.handle_sync_request(flask.request, service=mock_service)
+
+    assert resp.status_code == 200
+    passed_cfg = mock_service.run.call_args.args[0]
+    assert len(passed_cfg.extra_capacity) == 1
+    pattern, rule = passed_cfg.extra_capacity[0]
+    assert pattern == "^n2-"
+    assert rule.percent == 5.0
+    assert rule.minimum_extra == 1
+    assert rule.maximum_extra == 5
+    assert rule.rounding == "ceil"
+
+    with app.test_request_context(
+            "/",
+            method="POST",
+            data=json.dumps({
+                "extra_capacity": {
+                    "^n2-": {
+                        "minimum_extra": 10,
+                        "maximum_extra": 2,
+                    }
+                }
+            }),
+            content_type="application/json",
+    ):
+        bad_resp = app_main.handle_sync_request(flask.request,
+                                                service=mock_service)
+    assert bad_resp.status_code == 400

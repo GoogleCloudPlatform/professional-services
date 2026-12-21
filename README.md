@@ -451,6 +451,8 @@ Platform usage.
     / Airflow 1 environment and generates terraform. Configures new Cloud Composer 2
     environment to meet your workload demands.
 *   [ComfyUI Custom Nodes for VertexAI](tools/comfyui_custom_nodes) - A collection of custom nodes for ComfyUI that allows you to use VertexAI models in ComfyUI workflows.
+*   [Compute Engine Reservations Manager](tools/compute-reservation-manager/) - Manages Compute Engine capacity reservations automatically 
+     based on existing usage.
 *   [CUD Prioritized Attribution](tools/cuds-prioritized-attribution) - A tool
     that allows GCP customers who purchased Committed Use Discounts (CUDs) to
     prioritize a specific scope (e.g. project or folder) to attribute CUDs first
