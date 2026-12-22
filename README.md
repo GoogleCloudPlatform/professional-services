@@ -115,7 +115,7 @@ them to fit your particular use case.
     table. It works with any table, regardless the schema. It shows how to
     update your key for a table with existing data, to try out different
     alternatives to improve performance.
-*   [Carbon Footprint Reporting](examples/carbon-foortprint-dashboard) - Example of
+*   [Carbon Footprint Reporting](examples/carbon-footprint-dashboard) - Example of
     using the prebuilt Data studio & Looker template for analysing GCP Carbon Footprint Estimates.
 *   [ChaosAgent](examples/chaos-agent) - ADK-based, safety-first chaos
     engineering agent for Google Cloud Fault Injection Testing (FIT), App Hub,
@@ -141,7 +141,7 @@ them to fit your particular use case.
     Examples of Cloud Data Fusion Functions and Plugins.
 *   [Cloud DNS load balancing](examples/cloud-dns-load-balancing) - Multi-region HA setup for GCE VMs and Cloud Run based applications utilizing Cloud DNS load balancing and multiple Google Cloud load balancer types.
 *   [Cloud DNS public zone monitoring](examples/cloud-dns-public-zone-dashboard) - Visualizing Cloud DNS public zone query data using log-based metrics and Cloud Monitoring.
-*   [Cloud Function Act As](examples/cloud-function-act-as) - Example of
+*   [Cloud Function Act As](examples/cloud-functions-act-as) - Example of
     executing a Cloud Function on behalf and with IAM permissions of the GitHub
     Workload Identity caller.
 *   [Cloud Function VM Delete Event Handler Example](examples/gcf-pubsub-vm-delete-event-handler) -
@@ -155,7 +155,7 @@ them to fit your particular use case.
 *   [Cloud Run to BQ](examples/cloudrun-to-bq) - Solution to accept events/data
     on HTTP REST Endpoint and insert into BQ.
 *   [Cloud Run CRL Monitor](examples/cloudrun-crl-monitor) - Cloud Run based solution for continuous monitoring of CRL distribution endpoints including CRL validity verification and alerting.
-*   [Cloud SQL Custom Metric](examples/cloud-sql-custom-metric) - An example of
+*   [Cloud SQL Custom Metric](examples/cloudsql-custom-metric) - An example of
     creating a Stackdriver custom metric monitoring Cloud SQL Private Services
     IP consumption.
 *   [Cloud Support API](examples/cloud-support) - Sample code using Cloud
@@ -188,8 +188,6 @@ them to fit your particular use case.
 Built for creators, marketers, and developers, this application provides a hands-on, interactive experience with cutting-edge multimodal capabilities.
 *   [Data Generator](examples/dataflow-data-generator) - Generate random data
     with a custom schema at scale for integration tests or demos.
-*   [Dataflow BigQuery Transpose Example](examples/dataflow-bigquery-transpose) -
-    An example pipeline to transpose/pivot/rotate a BigQuery table.
 *   [Dataflow Custom Templates Example](examples/dataflow-custom-templates) - An
     example that demonstrates how to build custom Dataflow templates.
 *   [Dataflow Elasticsearch Indexer](examples/dataflow-elasticsearch-indexer) -
@@ -202,8 +200,6 @@ Built for creators, marketers, and developers, this application provides a hands
 *   [Dataflow Flex Template in Restricted Networking Env](examples/dataflow-flex-python/) -
     Example implements a python flex template which can be run in an environment
     where workers can not download python packages due to egress traffic restrictions.
-*   [Dataflow Python Examples](examples/dataflow-python-examples) - Various ETL
-    examples using the Dataflow Python SDK.
 *   [Dataflow Streaming Benchmark](examples/dataflow-streaming-benchmark) -
     Utility to publish randomized fake JSON messages to a Cloud Pub/Sub topic at
     a configured QPS.
@@ -224,7 +220,7 @@ Built for creators, marketers, and developers, this application provides a hands
     and continuous deployment.
 *   [Dataflow XML to BigQuery](examples/dataflow-xmlio-to-bq) - Example of
     loading XML data into BigQuery with DataFlow via XMLIO.
-*   [Data Loss Prevention hybrid inspection for MongoDB](examples/mongodb-hybrid-dlp) -
+*   [Data Loss Prevention hybrid inspection for MongoDB](tools/mongodb-hybrid-dlp) -
     A Cloud Function using MongoDB Change Streams that uses Sensitive Data Protection's
     hybrid Data Loss Prevention inspection API in near real-time.
 *   [Dataproc Spanner](examples/dataproc-spanner) - Dataproc cluster write to Spanner using Apache Spark in Scala.
