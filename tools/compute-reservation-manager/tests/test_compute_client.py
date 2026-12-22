@@ -295,7 +295,7 @@ def test_update_sharing_shared_to_local_and_add_projects_and_delete() -> None:
     )
     spec = ReservationSpec(zone="us-central1-a", machine_type="n2-standard-4")
 
-    # SPECIFIC_PROJECTS -> LOCAL
+    # SPECIFIC_PROJECTS -> LOCAL (clears consumer projects via v1 projectMap)
     client.update_sharing(
         "central-proj",
         ReconciliationAction(
@@ -305,12 +305,32 @@ def test_update_sharing_shared_to_local_and_add_projects_and_delete() -> None:
             spec=spec,
             current_share_type="SPECIFIC_PROJECTS",
             target_share_type="LOCAL",
-            consumer_projects_to_remove=frozenset({"200"}),
+            consumer_projects_to_remove=frozenset({"300", "200"}),
         ),
     )
     req_s2l = reservations_client.update.call_args.kwargs["request"]
-    assert req_s2l.paths == "shareSettings.shareType"
+    assert req_s2l.paths == (
+        "shareSettings.shareType,shareSettings.projectMap.200,shareSettings.projectMap.300"
+    )
     assert req_s2l.reservation_resource.share_settings.share_type == "LOCAL"
+    assert not req_s2l.reservation_resource.share_settings.project_map
+
+    # SPECIFIC_PROJECTS -> LOCAL fallback when consumer_projects_to_remove is empty
+    client.update_sharing(
+        "central-proj",
+        ReconciliationAction(
+            action_type=ActionType.UPDATE_SHARING,
+            zone="us-central1-a",
+            reservation_name="auto-res-1",
+            spec=spec,
+            current_share_type="SPECIFIC_PROJECTS",
+            target_share_type="LOCAL",
+        ),
+    )
+    req_s2l_fallback = reservations_client.update.call_args.kwargs["request"]
+    assert req_s2l_fallback.paths == "shareSettings.shareType,shareSettings.projects"
+    assert req_s2l_fallback.reservation_resource.share_settings.share_type == "LOCAL"
+    assert not req_s2l_fallback.reservation_resource.share_settings.project_map
 
     # SPECIFIC_PROJECTS add project
     client.update_sharing(

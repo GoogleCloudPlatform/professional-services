@@ -34,6 +34,7 @@ class FakeAsset:
     name: str
     ancestors: list[str]
     resource: FakeAssetResource
+    asset_type: str = "compute.googleapis.com/Instance"
 
 
 def make_instance_asset(
@@ -92,6 +93,200 @@ def make_instance_asset(
         ),
         ancestors=[f"projects/{project_number}", "organizations/999999999999"],
         resource=FakeAssetResource(data=data),
+        asset_type="compute.googleapis.com/Instance",
+    )
+
+
+def make_node_pool_asset(
+    *,
+    name: str = "nap-n2-standard-4-abc123",
+    project_number: str = "222222222222",
+    project_id: str | None = None,
+    asset_project: str | None = None,
+    cluster_location: str = "us-central1",
+    cluster_name: str = "autopilot-prod",
+    is_zonal_path: bool = False,
+    machine_type: str | None = "n2-standard-4",
+    status: str = "RUNNING",
+    compute_class: str | None = "my-custom-class",
+    extra_labels: dict[str, str] | None = None,
+    autopilot_enabled: bool | None = None,
+    instance_group_urls: list[str] | None = None,
+    locations: list[str] | None = None,
+    min_cpu_platform: str | None = None,
+    reservation_affinity_type: str | None = "ANY_RESERVATION",
+    reservation_affinity_raw: dict[str, Any] | None = None,
+    spot: bool = False,
+    preemptible: bool = False,
+    flex_start: bool = False,
+    queued_provisioning: bool = False,
+    node_group: str | None = None,
+    sole_tenant_affinities: list[dict[str, Any]] | None = None,
+    accelerators: list[dict[str, Any]] | None = None,
+    local_ssd_count: int | None = None,
+    ephemeral_storage_local_ssd: dict[str, Any] | None = None,
+    local_nvme_ssd_block: dict[str, Any] | None = None,
+    tpu_topology: str | None = None,
+    include_self_link: bool = True,
+    ancestors: list[str] | None = None,
+) -> FakeAsset:
+    resolved_project_id = project_id or project_number
+    path_project = asset_project or resolved_project_id
+    loc_segment = "zones" if is_zonal_path else "locations"
+
+    labels: dict[str, str] = {}
+    if compute_class is not None:
+        labels["cloud.google.com/compute-class"] = compute_class
+    if extra_labels:
+        labels.update(extra_labels)
+
+    node_config: dict[str, Any] = {}
+    if machine_type is not None:
+        node_config["machineType"] = machine_type
+    if labels:
+        node_config["labels"] = labels
+    if min_cpu_platform is not None:
+        node_config["minCpuPlatform"] = min_cpu_platform
+    if reservation_affinity_raw is not None:
+        node_config["reservationAffinity"] = reservation_affinity_raw
+    elif reservation_affinity_type is not None:
+        node_config["reservationAffinity"] = {
+            "consumeReservationType": reservation_affinity_type,
+        }
+    if spot:
+        node_config["spot"] = True
+    if preemptible:
+        node_config["preemptible"] = True
+    if flex_start:
+        node_config["flexStart"] = True
+    if node_group is not None:
+        node_config["nodeGroup"] = node_group
+    if sole_tenant_affinities:
+        node_config["soleTenantConfig"] = {
+            "nodeAffinities": sole_tenant_affinities,
+        }
+    if accelerators:
+        node_config["accelerators"] = accelerators
+    if local_ssd_count is not None:
+        node_config["localSsdCount"] = local_ssd_count
+    if ephemeral_storage_local_ssd is not None:
+        node_config[
+            "ephemeralStorageLocalSsdConfig"] = ephemeral_storage_local_ssd
+    if local_nvme_ssd_block is not None:
+        node_config["localNvmeSsdBlockConfig"] = local_nvme_ssd_block
+
+    data: dict[str, Any] = {
+        "name": name,
+        "status": status,
+        "config": node_config,
+    }
+    if include_self_link:
+        data["selfLink"] = (
+            f"https://container.googleapis.com/v1/projects/{resolved_project_id}/"
+            f"{loc_segment}/{cluster_location}/clusters/{cluster_name}/nodePools/{name}"
+        )
+    if autopilot_enabled is not None:
+        data["autopilotConfig"] = {"enabled": autopilot_enabled}
+    if instance_group_urls is not None:
+        data["instanceGroupUrls"] = instance_group_urls
+    if locations is not None:
+        data["locations"] = locations
+    if queued_provisioning:
+        data["queuedProvisioning"] = {"enabled": True}
+    if tpu_topology is not None:
+        data["placementPolicy"] = {"tpuTopology": tpu_topology}
+
+    resolved_ancestors = (ancestors if ancestors is not None else [
+        f"projects/{project_number}", "organizations/999999999999"
+    ])
+    return FakeAsset(
+        name=(f"//container.googleapis.com/projects/{path_project}/"
+              f"{loc_segment}/{cluster_location}/clusters/{cluster_name}/"
+              f"nodePools/{name}"),
+        ancestors=resolved_ancestors,
+        resource=FakeAssetResource(data=data),
+        asset_type="container.googleapis.com/NodePool",
+    )
+
+
+def make_k8s_node_asset(
+    *,
+    name: str = "gk3-autopilot-prod-nap-n2-standard-4-abc123-node1",
+    project_number: str = "222222222222",
+    project_id: str | None = None,
+    asset_project: str | None = None,
+    cluster_location: str = "us-central1",
+    cluster_name: str = "autopilot-prod",
+    is_zonal_path: bool = False,
+    node_pool_name: str | None = "nap-n2-standard-4-abc123",
+    zone: str | None = "us-central1-a",
+    compute_class: str | None = "my-custom-class",
+    instance_type: str | None = "n2-standard-4",
+    ready_status: str | None = "True",
+    phase: str | None = None,
+    deletion_timestamp: str | None = None,
+    provider_id: str | None = None,
+    extra_labels: dict[str, str] | None = None,
+    ancestors: list[str] | None = None,
+) -> FakeAsset:
+    resolved_project_id = project_id or project_number
+    path_project = asset_project or resolved_project_id
+    loc_segment = "zones" if is_zonal_path else "locations"
+
+    labels: dict[str, str] = {}
+    if node_pool_name is not None:
+        labels["cloud.google.com/gke-nodepool"] = node_pool_name
+    if zone is not None:
+        labels["topology.kubernetes.io/zone"] = zone
+    if compute_class is not None:
+        labels["cloud.google.com/compute-class"] = compute_class
+    if instance_type is not None:
+        labels["node.kubernetes.io/instance-type"] = instance_type
+    if extra_labels:
+        labels.update(extra_labels)
+
+    metadata: dict[str, Any] = {"name": name, "labels": labels}
+    if deletion_timestamp is not None:
+        metadata["deletionTimestamp"] = deletion_timestamp
+
+    spec: dict[str, Any] = {}
+    if provider_id is None and zone is not None:
+        spec["providerID"] = f"gce://{resolved_project_id}/{zone}/{name}"
+    elif provider_id:
+        spec["providerID"] = provider_id
+
+    status_obj: dict[str, Any] = {}
+    if phase is not None:
+        status_obj["phase"] = phase
+    if ready_status is not None:
+        status_obj["conditions"] = [
+            {
+                "type": "MemoryPressure",
+                "status": "False"
+            },
+            {
+                "type": "Ready",
+                "status": ready_status
+            },
+        ]
+
+    data: dict[str, Any] = {
+        "apiVersion": "v1",
+        "kind": "Node",
+        "metadata": metadata,
+        "spec": spec,
+        "status": status_obj,
+    }
+    resolved_ancestors = (ancestors if ancestors is not None else [
+        f"projects/{project_number}", "organizations/999999999999"
+    ])
+    return FakeAsset(
+        name=(f"//container.googleapis.com/projects/{path_project}/"
+              f"{loc_segment}/{cluster_location}/clusters/{cluster_name}/"
+              f"k8s/nodes/{name}"),
+        ancestors=resolved_ancestors,
+        resource=FakeAssetResource(data=data),
+        asset_type="k8s.io/Node",
     )
 
 

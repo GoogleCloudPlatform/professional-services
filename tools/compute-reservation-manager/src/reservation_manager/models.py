@@ -137,12 +137,19 @@ class UsageDemand:
 
 @dataclass(frozen=True)
 class InventoryResult:
-    """Result of fetching and filtering Compute Engine instances from CAI."""
+    """Result of fetching and filtering Compute Engine and GKE assets from CAI."""
 
     usage: dict[ReservationSpec, UsageDemand]
     instances_scanned: int
     instances_eligible: int
     skipped_instances: dict[str, int]
+    gke_node_pools_scanned: int = 0
+    gke_node_pools_eligible: int = 0
+    gke_node_pools_missing_reservation_affinity: int = 0
+    gke_skipped_node_pools: dict[str, int] = field(default_factory=dict)
+    gke_nodes_scanned: int = 0
+    gke_nodes_eligible: int = 0
+    gke_skipped_nodes: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -243,6 +250,14 @@ class SyncReport:
     instances_eligible: int
     skipped_instances: dict[str, int]
     reconcile_mode: str = "grow_and_shrink"
+    gke_enabled: bool = False
+    gke_node_pools_scanned: int = 0
+    gke_node_pools_eligible: int = 0
+    gke_node_pools_missing_reservation_affinity: int = 0
+    gke_skipped_node_pools: dict[str, int] = field(default_factory=dict)
+    gke_nodes_scanned: int = 0
+    gke_nodes_eligible: int = 0
+    gke_skipped_nodes: dict[str, int] = field(default_factory=dict)
     actions_planned: list[ReconciliationAction] = field(default_factory=list)
     actions_executed: list[ReconciliationAction] = field(default_factory=list)
     actions_skipped_safety_guard: list[ReconciliationAction] = field(
@@ -270,6 +285,24 @@ class SyncReport:
                     self.instances_eligible,
                 "skipped_instances":
                     dict(sorted(self.skipped_instances.items())),
+                "gke": {
+                    "enabled":
+                        self.gke_enabled,
+                    "node_pools_scanned":
+                        self.gke_node_pools_scanned,
+                    "node_pools_eligible":
+                        self.gke_node_pools_eligible,
+                    "node_pools_missing_reservation_affinity":
+                        self.gke_node_pools_missing_reservation_affinity,
+                    "skipped_node_pools":
+                        dict(sorted(self.gke_skipped_node_pools.items())),
+                    "nodes_scanned":
+                        self.gke_nodes_scanned,
+                    "nodes_eligible":
+                        self.gke_nodes_eligible,
+                    "skipped_nodes":
+                        dict(sorted(self.gke_skipped_nodes.items())),
+                },
                 "actions_planned":
                     len(self.actions_planned),
                 "actions_executed":
