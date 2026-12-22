@@ -1185,3 +1185,130 @@ def test_parse_inventory_prevents_double_counting_gke_standard_and_visible_vms(
     }
     spec = ReservationSpec(zone="us-central1-a", machine_type="n2-standard-4")
     assert result.usage[spec].count_by_project == {"701": 2}
+
+
+def test_parse_gke_node_pool_reconciling_and_running_with_error_statuses(
+    base_config: Config,) -> None:
+    cfg = base_config.with_overrides({"gke": {}})
+
+    # 1. RECONCILING pool (e.g., node auto-upgrade/repair): Ready=True nodes count,
+    # while unready/terminating nodes are still filtered by _is_k8s_node_running.
+    np_reconciling = make_node_pool_asset(
+        name="nap-custom-reconciling",
+        project_number="801",
+        project_id="gke-prod-1",
+        status="RECONCILING",
+        machine_type="n2-standard-4",
+        compute_class="custom-api",
+        reservation_affinity_type="ANY_RESERVATION",
+    )
+    # 2. RUNNING_WITH_ERROR pool: partially usable, Ready=True nodes still count.
+    np_running_err = make_node_pool_asset(
+        name="nap-custom-rwe",
+        project_number="801",
+        project_id="gke-prod-1",
+        status="RUNNING_WITH_ERROR",
+        machine_type="n2-standard-8",
+        compute_class="custom-batch",
+        reservation_affinity_type="ANY_RESERVATION_THEN_FAIL",
+    )
+    # 3. PROVISIONING / STOPPING / ERROR pools must still be skipped along with their nodes.
+    np_provisioning = make_node_pool_asset(
+        name="nap-custom-provisioning",
+        project_number="801",
+        project_id="gke-prod-1",
+        status="PROVISIONING",
+        machine_type="n2-standard-4",
+        compute_class="custom-api",
+        reservation_affinity_type="ANY_RESERVATION",
+    )
+
+    nodes = [
+        # RECONCILING: 2 Ready=True nodes + 1 Ready=False + 1 terminating (deletionTimestamp)
+        make_k8s_node_asset(
+            name="gk3-autopilot-prod-nap-custom-reconciling-1",
+            project_number="801",
+            project_id="gke-prod-1",
+            node_pool_name="nap-custom-reconciling",
+            zone="us-central1-a",
+            compute_class="custom-api",
+            instance_type="n2-standard-4",
+            ready_status="True",
+        ),
+        make_k8s_node_asset(
+            name="gk3-autopilot-prod-nap-custom-reconciling-2",
+            project_number="801",
+            project_id="gke-prod-1",
+            node_pool_name="nap-custom-reconciling",
+            zone="us-central1-a",
+            compute_class="custom-api",
+            instance_type="n2-standard-4",
+            ready_status="True",
+        ),
+        make_k8s_node_asset(
+            name="gk3-autopilot-prod-nap-custom-reconciling-notready",
+            project_number="801",
+            project_id="gke-prod-1",
+            node_pool_name="nap-custom-reconciling",
+            zone="us-central1-a",
+            compute_class="custom-api",
+            instance_type="n2-standard-4",
+            ready_status="False",
+        ),
+        make_k8s_node_asset(
+            name="gk3-autopilot-prod-nap-custom-reconciling-deleting",
+            project_number="801",
+            project_id="gke-prod-1",
+            node_pool_name="nap-custom-reconciling",
+            zone="us-central1-a",
+            compute_class="custom-api",
+            instance_type="n2-standard-4",
+            ready_status="True",
+            deletion_timestamp="2026-01-01T00:00:00Z",
+        ),
+        # RUNNING_WITH_ERROR: 1 Ready=True node
+        make_k8s_node_asset(
+            name="gk3-autopilot-prod-nap-custom-rwe-1",
+            project_number="801",
+            project_id="gke-prod-1",
+            node_pool_name="nap-custom-rwe",
+            zone="us-central1-b",
+            compute_class="custom-batch",
+            instance_type="n2-standard-8",
+            ready_status="True",
+        ),
+        # PROVISIONING: 1 Ready=True node (skipped because pool is PROVISIONING)
+        make_k8s_node_asset(
+            name="gk3-autopilot-prod-nap-custom-provisioning-1",
+            project_number="801",
+            project_id="gke-prod-1",
+            node_pool_name="nap-custom-provisioning",
+            zone="us-central1-a",
+            compute_class="custom-api",
+            instance_type="n2-standard-4",
+            ready_status="True",
+        ),
+    ]
+
+    result = parse_gke_assets(
+        [np_reconciling, np_running_err, np_provisioning],
+        nodes,
+        cfg,
+    )
+
+    assert result.gke_node_pools_scanned == 3
+    assert result.gke_node_pools_eligible == 2
+    assert result.gke_skipped_node_pools == {"not_running": 1}
+    assert result.gke_nodes_scanned == 6
+    assert result.gke_nodes_eligible == 3
+    assert result.gke_skipped_nodes == {
+        "not_running": 2,
+        "node_pool_not_running": 1,
+    }
+    spec_reconciling = ReservationSpec(zone="us-central1-a",
+                                       machine_type="n2-standard-4")
+    spec_rwe = ReservationSpec(zone="us-central1-b",
+                               machine_type="n2-standard-8")
+    assert set(result.usage.keys()) == {spec_reconciling, spec_rwe}
+    assert result.usage[spec_reconciling].count_by_project == {"801": 2}
+    assert result.usage[spec_rwe].count_by_project == {"801": 1}

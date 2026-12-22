@@ -264,6 +264,14 @@ _UNSET_GKE_RESERVATION_AFFINITY_TYPES = frozenset({
     "UNDEFINED_CONSUME_RESERVATION_TYPE",
 })
 
+# GKE NodePool statuses where existing Ready k8s.io/Nodes continue serving
+# workloads and consuming reservations (e.g., upgrades/repairs or partial errors).
+_ELIGIBLE_GKE_NODE_POOL_STATUSES = frozenset({
+    "RUNNING",
+    "RECONCILING",
+    "RUNNING_WITH_ERROR",
+})
+
 
 @dataclass(frozen=True)
 class _ParsedK8sNode:
@@ -1220,7 +1228,7 @@ def parse_gke_assets(
             continue
 
         status = str(data.get("status") or "").strip().upper()
-        if status != "RUNNING":
+        if status not in _ELIGIBLE_GKE_NODE_POOL_STATUSES:
             _skip_gke_node_pool(
                 skipped_node_pools,
                 "not_running",
@@ -1231,7 +1239,9 @@ def parse_gke_assets(
                 project_number=project_number,
                 compute_class=compute_class,
                 machine_type=machine_type,
-                detail=f"node pool status is '{status}' (must be RUNNING)",
+                detail=
+                (f"node pool status is '{status}' "
+                 f"(must be RUNNING, RECONCILING, or RUNNING_WITH_ERROR)"),
                 status=status,
             )
             for node in pool_nodes:
@@ -1245,7 +1255,8 @@ def parse_gke_assets(
                     node_pool_name=node.node_pool_name,
                     zone=node.zone,
                     detail=
-                    f"owning node pool status is '{status}' (must be RUNNING)",
+                    (f"owning node pool status is '{status}' "
+                     f"(must be RUNNING, RECONCILING, or RUNNING_WITH_ERROR)"),
                     status=status,
                 )
             continue

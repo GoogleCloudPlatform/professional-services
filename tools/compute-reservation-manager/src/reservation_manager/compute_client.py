@@ -390,7 +390,15 @@ class ComputeReservationsClient:
             )
         elif (action.current_share_type == "SPECIFIC_PROJECTS" and
               action.target_share_type == "LOCAL"):
-            paths = ["shareSettings.shareType"]
+            projects_to_remove = sorted(action.consumer_projects_to_remove)
+            if projects_to_remove:
+                paths = [
+                    "shareSettings.shareType",
+                    *(f"shareSettings.projectMap.{proj}"
+                      for proj in projects_to_remove),
+                ]
+            else:
+                paths = ["shareSettings.shareType", "shareSettings.projects"]
             reservation_resource = compute_v1.Reservation(
                 name=action.reservation_name,
                 share_settings=compute_v1.ShareSettings(share_type="LOCAL"),
