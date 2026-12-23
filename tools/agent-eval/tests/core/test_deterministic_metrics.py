@@ -32,6 +32,7 @@ from agent_eval.core.deterministic_metrics import (
     calculate_token_usage,
     calculate_tool_success_rate,
     calculate_tool_utilization,
+    compare_run_traces,
     evaluate_deterministic_metrics,
 )
 
@@ -626,3 +627,118 @@ def test_evaluate_deterministic_metrics_includes_run_fingerprint():
     assert "run_fingerprint" in results
     assert results["run_fingerprint"]["score"] == 1.0
     assert len(results["run_fingerprint"]["details"]["fingerprint"]) == 64
+
+
+def test_compare_run_traces_identical():
+    """Identical traces match, with fingerprints matching the metric."""
+    result = compare_run_traces(_fingerprint_trace(), _fingerprint_trace())
+    _, _, details = calculate_run_fingerprint(_fingerprint_trace())
+    assert result["match"] is True
+    assert result["first_difference"] is None
+    assert result["fingerprint_a"] == details["fingerprint"]
+    assert result["fingerprint_b"] == details["fingerprint"]
+    assert result["output_hash_a"] == details["output_hash"]
+    assert result["span_count_a"] == result["span_count_b"] == 2
+    assert result["tool_sequence_a"] == ["lookup_invoice"]
+    assert "Runs match" in result["explanation"]
+
+
+def test_compare_run_traces_ignores_timestamps_and_cache():
+    """Timing and cache/token-count drift must still report a match."""
+    a = _fingerprint_trace()
+    b = _fingerprint_trace()
+    b[0]["start_time"] = 9_999_000_000_000
+    b[0]["end_time"] = 10_000_000_000_000
+    b[1]["start_time"] = 10_000_000_000_000
+    b[1]["end_time"] = 11_000_000_000_000
+    payload = json.loads(b[0]["attributes"]["gcp.vertex.agent.llm_response"])
+    payload["usage_metadata"]["cached_content_token_count"] = 0
+    payload["usage_metadata"]["total_token_count"] = 60
+    b[0]["attributes"]["gcp.vertex.agent.llm_response"] = json.dumps(payload)
+    result = compare_run_traces(a, b)
+    assert result["match"] is True
+    assert result["first_difference"] is None
+
+
+def test_compare_run_traces_names_first_differing_tool_span():
+    """A changed tool input is named by span index and field, not dumped."""
+    changed = _fingerprint_trace()
+    changed[1]["attributes"]["tool.input"] = json.dumps(
+        {"invoice_id": "INV-999"})
+    result = compare_run_traces(_fingerprint_trace(), changed)
+    assert result["match"] is False
+    assert result["fingerprint_a"] != result["fingerprint_b"]
+    diff = result["first_difference"]
+    assert diff["index"] == 1
+    assert diff["fields"] == ["tool_input"]
+    assert diff["a"]["name"] == "execute_tool lookup_invoice"
+    assert diff["a"]["tool_name"] == "lookup_invoice"
+    assert diff["a"]["tool_input"]["sha256"] != diff["b"]["tool_input"]["sha256"]
+    # Raw tool input / LLM text must not leak into the diff report.
+    dumped = json.dumps(result)
+    assert "INV-001" not in dumped
+    assert "INV-999" not in dumped
+    assert "invoice total" not in dumped
+    assert "span 1" in result["explanation"]
+
+
+def test_compare_run_traces_names_first_differing_llm_span():
+    """Changed LLM text (or model) is named at the LLM span."""
+    changed_text = _fingerprint_trace()
+    payload = json.loads(
+        changed_text[0]["attributes"]["gcp.vertex.agent.llm_response"])
+    payload["candidates"][0]["content"]["parts"][0]["text"] = (
+        "The invoice total is $43.")
+    changed_text[0]["attributes"]["gcp.vertex.agent.llm_response"] = (
+        json.dumps(payload))
+    result = compare_run_traces(_fingerprint_trace(), changed_text)
+    assert result["match"] is False
+    assert result["output_hash_a"] != result["output_hash_b"]
+    diff = result["first_difference"]
+    assert diff["index"] == 0
+    assert diff["fields"] == ["llm_text"]
+    assert "$43" not in json.dumps(result)
+
+    changed_model = _fingerprint_trace()
+    changed_model[0]["attributes"]["gen_ai.request.model"] = "gemini-3.1-pro"
+    result = compare_run_traces(_fingerprint_trace(), changed_model)
+    assert result["match"] is False
+    assert result["first_difference"]["index"] == 0
+    assert result["first_difference"]["fields"] == ["model"]
+    assert result["first_difference"]["b"]["model"] == "gemini-3.1-pro"
+
+
+def test_compare_run_traces_extra_span():
+    """An extra span is reported as a span_count difference at its index."""
+    longer = _fingerprint_trace()
+    longer.append({
+        "name": "execute_tool send_receipt",
+        "attributes": {"tool.name": "send_receipt", "tool.input": "{}"},
+    })
+    result = compare_run_traces(_fingerprint_trace(), longer)
+    assert result["match"] is False
+    assert result["span_count_a"] == 2
+    assert result["span_count_b"] == 3
+    assert result["tool_sequence_b"] == ["lookup_invoice", "send_receipt"]
+    diff = result["first_difference"]
+    assert diff["index"] == 2
+    assert diff["fields"] == ["span_count"]
+    assert diff["a"] is None
+    assert diff["b"]["name"] == "execute_tool send_receipt"
+
+
+def test_compare_run_traces_empty():
+    """Empty traces match each other and differ from a real run."""
+    both_empty = compare_run_traces([], [])
+    assert both_empty["match"] is True
+    assert both_empty["fingerprint_a"] is None
+    assert both_empty["fingerprint_b"] is None
+    assert both_empty["first_difference"] is None
+
+    one_empty = compare_run_traces([], _fingerprint_trace())
+    assert one_empty["match"] is False
+    assert one_empty["fingerprint_a"] is None
+    assert len(one_empty["fingerprint_b"]) == 64
+    assert one_empty["first_difference"]["index"] == 0
+    assert one_empty["first_difference"]["fields"] == ["span_count"]
+    assert one_empty["first_difference"]["a"] is None
