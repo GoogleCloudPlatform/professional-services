@@ -793,34 +793,25 @@ def _extract_llm_text(llm_response: Any) -> str:
     return ""
 
 
-def calculate_run_fingerprint(
-    session_trace: list[dict[str, Any]],) -> tuple[float, str, dict[str, Any]]:
+def _canonicalize_trace(
+    session_trace: list[dict[str, Any]],) -> dict[str, Any]:
     """
-    Compute a reproducible SHA-256 fingerprint of a single run's trace.
+    Canonicalise a trace for fingerprinting.
 
-    The fingerprint canonicalises each span to (name, span kind, tool name
-    and input, model, LLM response text, span status) and hashes the
-    ordered list. It deliberately EXCLUDES timestamps, latencies, token
-    counts and usage metadata: those can vary between two otherwise
-    identical runs (cache state, scheduling, timing), so including them
-    would make the fingerprint useless for repeat-run comparison.
-
-    Two runs of the same agent on the same input with the same model
-    produce the same fingerprint iff they took the same tool calls with
-    the same inputs and produced the same LLM text. Comparing fingerprints
-    across runs is therefore a cheap exact-reproducibility check; the
-    score is 1.0 when a fingerprint was computed, 0.0 for an empty trace.
+    Each span becomes (name, span kind, tool name and input, model, LLM
+    response text, span status). Timestamps, latencies, token counts and
+    usage metadata are deliberately excluded: they can vary between two
+    otherwise identical runs (cache state, scheduling, timing), so
+    including them would make the fingerprint useless for repeat-run
+    comparison.
     """
-    if not session_trace:
-        return 0.0, "No trace data available for run fingerprint", {}
-
     canonical: list[dict[str, Any]] = []
     llm_calls = 0
     tool_calls = 0
     tool_sequence: list[str] = []
     output_texts: list[str] = []
 
-    for span in session_trace:
+    for span in session_trace or []:
         if not isinstance(span, dict):
             continue
         name = str(span.get("name", ""))
@@ -869,30 +860,212 @@ def calculate_run_fingerprint(
             "llm_text": llm_text,
         })
 
+    return {
+        "canonical": canonical,
+        "llm_calls": llm_calls,
+        "tool_calls": tool_calls,
+        "tool_sequence": tool_sequence,
+        "output_texts": output_texts,
+    }
+
+
+def _fingerprint_canonical(canonical: list[dict[str, Any]]) -> str:
+    """SHA-256 over the canonical trace, exactly as run_fingerprint hashes it."""
     payload = json.dumps(
         canonical, sort_keys=True, separators=(",", ":"), default=str
     ).encode("utf-8")
-    fingerprint = hashlib.sha256(payload).hexdigest()
+    return hashlib.sha256(payload).hexdigest()
+
+
+def calculate_run_fingerprint(
+    session_trace: list[dict[str, Any]],) -> tuple[float, str, dict[str, Any]]:
+    """
+    Compute a reproducible SHA-256 fingerprint of a single run's trace.
+
+    The fingerprint canonicalises each span to (name, span kind, tool name
+    and input, model, LLM response text, span status) and hashes the
+    ordered list. It deliberately EXCLUDES timestamps, latencies, token
+    counts and usage metadata: those can vary between two otherwise
+    identical runs (cache state, scheduling, timing), so including them
+    would make the fingerprint useless for repeat-run comparison.
+
+    Two runs of the same agent on the same input with the same model
+    produce the same fingerprint iff they took the same tool calls with
+    the same inputs and produced the same LLM text. Comparing fingerprints
+    across runs is therefore a cheap exact-reproducibility check; the
+    score is 1.0 when a fingerprint was computed, 0.0 for an empty trace.
+    To find where two runs diverged, see compare_run_traces.
+    """
+    if not session_trace:
+        return 0.0, "No trace data available for run fingerprint", {}
+
+    canon = _canonicalize_trace(session_trace)
+    canonical = canon["canonical"]
+    fingerprint = _fingerprint_canonical(canonical)
     output_hash = hashlib.sha256(
-        "\n".join(output_texts).encode("utf-8")).hexdigest()
+        "\n".join(canon["output_texts"]).encode("utf-8")).hexdigest()
 
     explanation = (
         f"Run fingerprint: {fingerprint[:12]}… "
-        f"Spans: {len(canonical)}, LLM calls: {llm_calls}, "
-        f"Tool calls: {tool_calls} [{', '.join(tool_sequence)}]. "
+        f"Spans: {len(canonical)}, LLM calls: {canon['llm_calls']}, "
+        f"Tool calls: {canon['tool_calls']} "
+        f"[{', '.join(canon['tool_sequence'])}]. "
         f"Compare this hash across repeat runs: identical means "
         f"bit-identical tool calls and LLM text.")
 
     details = {
         "fingerprint": fingerprint,
         "span_count": len(canonical),
-        "llm_call_count": llm_calls,
-        "tool_call_count": tool_calls,
-        "tool_sequence": tool_sequence,
+        "llm_call_count": canon["llm_calls"],
+        "tool_call_count": canon["tool_calls"],
+        "tool_sequence": canon["tool_sequence"],
         "output_hash": output_hash,
     }
 
     return 1.0, explanation, details
+
+
+def _summarize_canonical_span(
+    span: dict[str, Any] | None,) -> dict[str, Any] | None:
+    """
+    Summarise one canonical span for a diff report.
+
+    Small identifying fields are returned as-is. Tool input and LLM text
+    can be large or sensitive, so they are represented by hash and length
+    only — enough to see that they differ, without dumping their contents.
+    """
+    if span is None:
+        return None
+
+    def _hash_value(value: Any) -> dict[str, Any]:
+        if isinstance(value, str):
+            payload = value.encode("utf-8")
+        else:
+            payload = json.dumps(
+                value, sort_keys=True, separators=(",", ":"), default=str
+            ).encode("utf-8")
+        return {
+            "sha256": hashlib.sha256(payload).hexdigest(),
+            "length": len(payload),
+        }
+
+    return {
+        "name": span["name"],
+        "kind": span["kind"],
+        "model": span["model"],
+        "status": span["status"],
+        "tool_name": span["tool_name"],
+        "tool_input": _hash_value(span["tool_input"]),
+        "llm_text": _hash_value(span["llm_text"]),
+    }
+
+
+def compare_run_traces(
+    session_trace_a: list[dict[str, Any]],
+    session_trace_b: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """
+    Compare two runs and name the first span where they diverged.
+
+    This is the cross-run companion to calculate_run_fingerprint. It takes
+    the two traces rather than two fingerprint hashes, because a hash
+    alone cannot say where the runs differ. Both traces are canonicalised
+    exactly as run_fingerprint canonicalises them — timestamps, latencies,
+    token counts and cache/usage metadata excluded — so timing or cache
+    drift between otherwise identical runs still reports a match.
+
+    Returns a dict with:
+      - match: True iff the canonical traces are identical
+      - fingerprint_a / fingerprint_b: the run_fingerprint hash of each
+        trace, or None for an empty trace
+      - output_hash_a / output_hash_b, span_count_a / span_count_b,
+        tool_sequence_a / tool_sequence_b
+      - first_difference: None on a match, otherwise the index of the
+        first differing span, the canonical fields that differ there, and
+        a summary of each side's span (tool input and LLM text hashed,
+        not dumped). A missing span is reported with fields=["span_count"]
+        and the missing side as None.
+      - explanation: one human-readable line summarising the result
+
+    Identical fingerprints prove the runs took the same tool calls with
+    the same inputs and produced the same LLM text. They do not prove
+    correctness or safety: this is a reproducibility check, not an
+    attestation.
+    """
+    canon_a = _canonicalize_trace(session_trace_a)
+    canon_b = _canonicalize_trace(session_trace_b)
+    canonical_a = canon_a["canonical"]
+    canonical_b = canon_b["canonical"]
+
+    def _fingerprint(canon: dict[str, Any]) -> str | None:
+        if not canon["canonical"]:
+            return None
+        return _fingerprint_canonical(canon["canonical"])
+
+    def _output_hash(canon: dict[str, Any]) -> str | None:
+        if not canon["canonical"]:
+            return None
+        return hashlib.sha256(
+            "\n".join(canon["output_texts"]).encode("utf-8")).hexdigest()
+
+    fingerprint_a = _fingerprint(canon_a)
+    fingerprint_b = _fingerprint(canon_b)
+    match = canonical_a == canonical_b
+
+    first_difference: dict[str, Any] | None = None
+    if not match:
+        fields_order = [
+            "name", "kind", "model", "status",
+            "tool_name", "tool_input", "llm_text",
+        ]
+        for index in range(max(len(canonical_a), len(canonical_b))):
+            span_a = canonical_a[index] if index < len(canonical_a) else None
+            span_b = canonical_b[index] if index < len(canonical_b) else None
+            if span_a == span_b:
+                continue
+            if span_a is None or span_b is None:
+                fields = ["span_count"]
+            else:
+                fields = [f for f in fields_order if span_a[f] != span_b[f]]
+            first_difference = {
+                "index": index,
+                "fields": fields,
+                "a": _summarize_canonical_span(span_a),
+                "b": _summarize_canonical_span(span_b),
+            }
+            break
+
+    if match:
+        if fingerprint_a is None:
+            explanation = "Runs match: both traces are empty."
+        else:
+            explanation = (
+                f"Runs match: identical fingerprints "
+                f"({fingerprint_a[:12]}…).")
+    else:
+        # canonical_a != canonical_b, so the loop above found a difference.
+        diff = first_difference
+        span_name = (
+            (diff["a"] or {}).get("name")
+            or (diff["b"] or {}).get("name")
+            or "unknown span")
+        explanation = (
+            f"Runs differ at span {diff['index']} ({span_name}): "
+            f"{', '.join(diff['fields'])}.")
+
+    return {
+        "match": match,
+        "fingerprint_a": fingerprint_a,
+        "fingerprint_b": fingerprint_b,
+        "output_hash_a": _output_hash(canon_a),
+        "output_hash_b": _output_hash(canon_b),
+        "span_count_a": len(canonical_a),
+        "span_count_b": len(canonical_b),
+        "tool_sequence_a": canon_a["tool_sequence"],
+        "tool_sequence_b": canon_b["tool_sequence"],
+        "first_difference": first_difference,
+        "explanation": explanation,
+    }
 
 
 # Registry of all deterministic metrics

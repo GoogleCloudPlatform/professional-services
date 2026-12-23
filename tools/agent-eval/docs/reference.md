@@ -1116,6 +1116,24 @@ Automatically calculated from OpenTelemetry session traces. No configuration nee
 | `sandbox_usage` | `total_sandbox_ops`, `unique_ops_used`, `sandbox_tools_used` | Code execution / sandbox tool usage |
 | `run_fingerprint` | `fingerprint`, `span_count`, `llm_call_count`, `tool_call_count`, `tool_sequence`, `output_hash` | Run reproducibility: SHA-256 over the canonical trace (timing, token counts and cache state excluded) so repeat runs can be compared exactly |
 
+#### Repeat-run comparison: `run_fingerprint` + `compare_run_traces`
+
+`run_fingerprint` answers one question: *was this the same run?* Each span is canonicalised to (name, span kind, tool name + input, model, LLM response text, span status) and the ordered list is SHA-256 hashed. Timestamps, latencies, token counts and cache/usage metadata are deliberately excluded, because they vary between two otherwise identical runs. Identical fingerprints across repeat runs mean bit-identical tool calls (with identical inputs) and identical LLM text. That proves reproducibility, not correctness or safety — it is a comparison metric, not an attestation: nothing is signed and nothing is third-party verifiable.
+
+When two runs differ, `compare_run_traces` names the first span where they diverged. It takes the two session traces (the same trace shape the deterministic metrics consume), because a fingerprint hash alone cannot say where the runs differ:
+
+```python
+from agent_eval.core.deterministic_metrics import compare_run_traces
+
+result = compare_run_traces(trace_a, trace_b)
+if not result["match"]:
+    # e.g. "Runs differ at span 1 (execute_tool lookup_invoice): tool_input."
+    print(result["explanation"])
+    print(result["first_difference"]["index"], result["first_difference"]["fields"])
+```
+
+The result carries both fingerprints, output hashes, span counts and tool sequences, plus `first_difference` with the differing canonical fields at that span. Tool input and LLM text are represented by hash and length in the diff, not dumped, so the report is safe to log. A missing span is reported with `fields=["span_count"]`.
+
 > **Note (Model API Drift):** Token/cache/thinking metrics are computed by reading specific field names off each LLM response's `usage_metadata` — concretely: `prompt_token_count`, `candidates_token_count`, `cached_content_token_count`, `total_token_count`, `thoughts_token_count`. These are the field names emitted by the Gemini family today (Gemini 1.5 added `cached_content_token_count`; Gemini 2.5 added `thoughts_token_count`), and `agent-eval` has been verified against Gemini 3 / 3.1 Flash and Pro. When future model families ship and rename or restructure these fields, the affected metrics will silently report `0` rather than crash — same failure mode as the per-tool-call trace fields we patched in the May 2026 audit. If you bump to a new model family, sanity-check `eval_summary.json` for unexpected zeros under `token_usage`, `cache_efficiency`, or `thinking_metrics`. The extraction lives in `src/agent_eval/core/deterministic_metrics.py`.
 
 ### Managed Metrics (Vertex AI)

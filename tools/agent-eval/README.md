@@ -26,6 +26,8 @@ flowchart TD
 
 Each phase inside `run` is also exposed as a standalone command (`generate`, `grade`, `compare`, `optimize`, `analyze`, `report`, `dashboard`) for finer control, with `simulate`, `interact`, and `evaluate` supported as backwards-compatible aliases. The CLI teaches as you go — `--help` and the in-flow prompts carry the technical detail; [`docs/reference.md`](docs/reference.md) is the deep catalog.
 
+Alongside the LLM-judge metrics, every run also gets deterministic metrics computed from its trace — tokens, latency, tool success, and `run_fingerprint`, a SHA-256 fingerprint of the run that makes repeat-run comparison exact: same fingerprint, same tool calls and LLM text. When two runs differ, `compare_run_traces` names the first span where they diverged. See [Deterministic Metrics](docs/reference.md#deterministic-metrics) in the reference.
+
 ## Quickstart
 
 ### [0] Install + set up Google Cloud
