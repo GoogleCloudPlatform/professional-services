@@ -19,7 +19,7 @@ packaging==24.2
 pandas==2.2.3
 pillow==13.0.0
 protobuf==5.29.6
-pyarrow==23.0.1
+pyarrow==26.0.1
 pyasn1==0.6.4
 pyasn1_modules==0.4.2
 pydeck==0.9.1
